@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { KeyRoundIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { CookieIcon, KeyRoundIcon, PauseIcon, PlayIcon } from "lucide-react";
 
 import {
   type ConnectionStatus,
@@ -52,6 +52,11 @@ export function BrowserControlPanel() {
           run(() => sendBrowserControlMessage("allowDaemon", { publicKey }))()
         }
       />
+      {view.cookiesRequested && (
+        <CookiesAllowAlert
+          onAllow={run(() => sendBrowserControlMessage("allowCookies"))}
+        />
+      )}
 
       {paired && (
         <section
@@ -245,6 +250,32 @@ function AllowAlert({
       )}
       <Button size="wide" onClick={() => onAllow(connection.publicKey)}>
         Allow
+      </Button>
+    </section>
+  );
+}
+
+function CookiesAllowAlert({ onAllow }: { onAllow: () => void }) {
+  return (
+    <section
+      role="alert"
+      aria-labelledby="browser-control-allow-cookies"
+      className="space-y-3 border-t px-4 py-4"
+    >
+      <div className="flex gap-2">
+        <CookieIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+        <div className="space-y-1">
+          <h2 id="browser-control-allow-cookies" className="font-semibold">
+            Allow cookies?
+          </h2>
+          <p className="text-muted-foreground">
+            An AI app asked for cookies, including HttpOnly ones. Allow them for
+            this browser. Remove a site in Settings to be asked again.
+          </p>
+        </div>
+      </div>
+      <Button size="wide" onClick={onAllow}>
+        Allow cookies
       </Button>
     </section>
   );

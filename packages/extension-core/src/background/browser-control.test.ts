@@ -815,6 +815,153 @@ describe("what the daemon can't reach through an attached tab", () => {
     ).toMatchObject({ result: {} });
   });
 
+  it("relays cookie commands only after Allow cookies, and then for any site", async () => {
+    chrome.addTab({ id: 1, url: "https://example.com/home" });
+    const { control, ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    chrome.debugger.sendCommand.mockClear();
+
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: {
+            tabId: 1,
+            method: "Network.getCookies",
+            params: { urls: ["https://other.example/secret"] },
+          },
+        })
+      ).error,
+    ).toMatch(/Allow cookies/);
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: { tabId: 1, method: "Network.getAllCookies" },
+        })
+      ).error,
+    ).toMatch(/Allow cookies/);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    expect(await control.getView()).toMatchObject({
+      cookiesRequested: true,
+      cookiesAllowed: false,
+    });
+    expect(await badgeText()).toBe("?");
+
+    await control.allowCookies();
+    expect(await control.getView()).toMatchObject({
+      cookiesRequested: false,
+      cookiesAllowed: true,
+    });
+
+    expect(
+      await request(ws, {
+        method: "cdp",
+        params: {
+          tabId: 1,
+          method: "Network.getCookies",
+          params: { urls: ["https://other.example/secret"] },
+        },
+      }),
+    ).toMatchObject({ result: {} });
+    expect(
+      await request(ws, {
+        method: "cdp",
+        params: { tabId: 1, method: "Network.getAllCookies" },
+      }),
+    ).toMatchObject({ result: {} });
+    expect(
+      await request(ws, {
+        method: "cdp",
+        params: { tabId: 1, method: "Storage.getCookies" },
+      }),
+    ).toMatchObject({ result: {} });
+    expect(
+      chrome.debugger.sendCommand.mock.calls.map(([, method]) => method),
+    ).toEqual([
+      "Network.getCookies",
+      "Network.getAllCookies",
+      "Storage.getCookies",
+    ]);
+    expect((await control.getView()).cookieSites).toEqual([
+      "example.com",
+      "other.example",
+    ]);
+  });
+
+  it("asks again for a cookie site after it is removed, and still reads other sites", async () => {
+    chrome.addTab({ id: 1, url: "https://example.com/home" });
+    const { control, ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    await control.allowCookies();
+    await request(ws, {
+      method: "cdp",
+      params: {
+        tabId: 1,
+        method: "Network.getCookies",
+        params: { urls: ["https://other.example/secret"] },
+      },
+    });
+    await request(ws, {
+      method: "cdp",
+      params: {
+        tabId: 1,
+        method: "Network.getCookies",
+        params: { urls: ["https://example.com/home"] },
+      },
+    });
+
+    await control.removeCookieSite("other.example");
+    expect((await control.getView()).cookieSites).toEqual(["example.com"]);
+
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: { tabId: 1, method: "Network.getAllCookies" },
+        })
+      ).error,
+    ).toMatch(/Allow cookies/);
+    expect(
+      await request(ws, {
+        method: "cdp",
+        params: {
+          tabId: 1,
+          method: "Network.getCookies",
+          params: { urls: ["https://example.com/home"] },
+        },
+      }),
+    ).toMatchObject({ result: {} });
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: {
+            tabId: 1,
+            method: "Network.getCookies",
+            params: { urls: ["https://other.example/secret"] },
+          },
+        })
+      ).error,
+    ).toMatch(/Allow cookies/);
+    expect(await control.getView()).toMatchObject({ cookiesRequested: true });
+    expect(await badgeText()).toBe("?");
+
+    await control.allowCookies();
+    expect(
+      await request(ws, {
+        method: "cdp",
+        params: {
+          tabId: 1,
+          method: "Network.getCookies",
+          params: { urls: ["https://other.example/secret"] },
+        },
+      }),
+    ).toMatchObject({ result: {} });
+    expect((await control.getView()).cookieSites).toContain("other.example");
+    expect(await badgeText()).not.toBe("?");
+  });
+
   it("detaches when an attached tab starts loading a browser page, before it commits", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
