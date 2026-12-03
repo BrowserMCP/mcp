@@ -21,6 +21,11 @@ import {
   browserIdItem,
   browserLabelItem,
   connectionStatusItem,
+  cookieSitesItem,
+  cookiesAllowedItem,
+  cookiesRequestedItem,
+  cookiesRequestedSitesItem,
+  revokedCookieSitesItem,
   lastActiveAppItem,
   lastFocusedAtItem,
   legacyPortItem,
@@ -34,8 +39,19 @@ import type {
   ConnectionStatus,
 } from "../types";
 import { updateBadge } from "./badge";
-import { getDeniedCdpMessage, getNavigationUrl } from "./cdp-policy";
+import {
+  cookiesAllowMessage,
+  getDeniedCdpMessage,
+  getNavigationUrl,
+  isCookieCdpMethod,
+} from "./cdp-policy";
 import { RelayConnection, type Welcome } from "./connection";
+import {
+  explicitCookieHosts,
+  hostsFromCookieCommand,
+  hostsNeedAllow,
+  mergeCookieSites,
+} from "./cookie-sites";
 import { DebuggerSessions } from "./debugger";
 import {
   type ExposureRules,
@@ -328,9 +344,13 @@ export class BrowserControl {
       }
       case "cdp": {
         const { method, params } = request.params;
-        const denied = getDeniedCdpMessage(method);
-        if (denied) {
-          throw new Error(denied);
+        if (isCookieCdpMethod(method)) {
+          await this.#allowCookieCommand(request.params.tabId, method, params);
+        } else {
+          const denied = getDeniedCdpMessage(method);
+          if (denied) {
+            throw new Error(denied);
+          }
         }
         const url = getNavigationUrl(method, params);
         if (url !== null) {
@@ -661,13 +681,16 @@ export class BrowserControl {
   }
 
   async #updateBadge(): Promise<void> {
-    const [legacyServer, lastActiveApp, groups] = await Promise.all([
-      legacyServerItem.getValue(),
-      lastActiveAppItem.getValue(),
-      appGroupsItem.getValue(),
-    ]);
+    const [legacyServer, lastActiveApp, groups, cookiesRequested] =
+      await Promise.all([
+        legacyServerItem.getValue(),
+        lastActiveAppItem.getValue(),
+        appGroupsItem.getValue(),
+        cookiesRequestedItem.getValue(),
+      ]);
     await updateBadge({
       pairingPending: this.#daemon !== null && !this.#daemon.paired,
+      cookiesPending: cookiesRequested,
       legacyServer,
       attachedCount: this.debugger.attachedTabIds.size,
       color: (lastActiveApp && groups.apps[lastActiveApp]?.color) || null,
@@ -690,6 +713,93 @@ export class BrowserControl {
   async resume(): Promise<void> {
     await pausedItem.setValue(false);
     await this.#sendState();
+  }
+
+  /**
+   * Relays a cookie command, or asks for **Allow cookies** when cookies are off or the site was removed.
+   * Records the site when the command is allowed.
+   */
+  async #allowCookieCommand(
+    tabId: number,
+    method: string,
+    params: unknown,
+  ): Promise<void> {
+    const tabUrl = await this.#tabUrl(tabId);
+    const explicit = explicitCookieHosts(params);
+    const [allowed, revoked] = await Promise.all([
+      cookiesAllowedItem.getValue(),
+      revokedCookieSitesItem.getValue(),
+    ]);
+    if (!allowed || hostsNeedAllow(explicit, revoked)) {
+      await cookiesRequestedItem.setValue(true);
+      await cookiesRequestedSitesItem.setValue(explicit);
+      await this.#updateBadge();
+      throw new Error(cookiesAllowMessage(method));
+    }
+    await this.#saveCookieSites(hostsFromCookieCommand(params, tabUrl));
+  }
+
+  /** The tab's URL, or "" when the tab is already gone. A missing tab doesn't block the command. */
+  async #tabUrl(tabId: number): Promise<string> {
+    try {
+      return getTabUrl(await browser.tabs.get(tabId));
+    } catch (error) {
+      console.warn("Couldn't read the tab URL for cookie sites", error);
+      return "";
+    }
+  }
+
+  /** Remembers the sites a relayed cookie command asked about, for the settings list. */
+  async #saveCookieSites(hosts: string[]): Promise<void> {
+    if (hosts.length === 0) {
+      return;
+    }
+    const current = await cookieSitesItem.getValue();
+    const next = mergeCookieSites(current, hosts);
+    if (
+      next.length === current.length &&
+      next.every((host, index) => host === current[index])
+    ) {
+      return;
+    }
+    await cookieSitesItem.setValue(next);
+  }
+
+  /**
+   * **Allow cookies**: cookie commands may run again. A prompt for named sites restores only those;
+   * a prompt for a command that names no site restores every removed site.
+   */
+  async allowCookies(): Promise<void> {
+    const [requested, revoked] = await Promise.all([
+      cookiesRequestedSitesItem.getValue(),
+      revokedCookieSitesItem.getValue(),
+    ]);
+    const restore = new Set(requested);
+    await cookiesAllowedItem.setValue(true);
+    await revokedCookieSitesItem.setValue(
+      requested.length === 0
+        ? []
+        : revoked.filter((host) => !restore.has(host)),
+    );
+    await cookiesRequestedItem.setValue(false);
+    await cookiesRequestedSitesItem.setValue([]);
+    await this.#updateBadge();
+  }
+
+  /** Removes a site from Settings. The next cookie command for it asks for **Allow cookies** again. */
+  async removeCookieSite(host: string): Promise<void> {
+    const normalized = host.trim().toLowerCase();
+    if (!normalized || normalized.includes("/") || !normalized.includes(".")) {
+      throw new Error("Invalid cookie site");
+    }
+    const [sites, revoked] = await Promise.all([
+      cookieSitesItem.getValue(),
+      revokedCookieSitesItem.getValue(),
+    ]);
+    await cookieSitesItem.setValue(sites.filter((site) => site !== normalized));
+    await revokedCookieSitesItem.setValue(
+      mergeCookieSites(revoked, [normalized]),
+    );
   }
 
   /** **Allow**: trusts the connected daemon's key from now on */
@@ -733,15 +843,27 @@ export class BrowserControl {
 
   /** What the popup shows */
   async getView(): Promise<BrowserControlView> {
-    const [connection, legacyServer, paused, groups, relayPort, label] =
-      await Promise.all([
-        connectionStatusItem.getValue(),
-        legacyServerItem.getValue(),
-        pausedItem.getValue(),
-        appGroupsItem.getValue(),
-        relayPortItem.getValue(),
-        browserLabelItem.getValue(),
-      ]);
+    const [
+      connection,
+      legacyServer,
+      paused,
+      groups,
+      relayPort,
+      label,
+      cookiesAllowed,
+      cookiesRequested,
+      cookieSites,
+    ] = await Promise.all([
+      connectionStatusItem.getValue(),
+      legacyServerItem.getValue(),
+      pausedItem.getValue(),
+      appGroupsItem.getValue(),
+      relayPortItem.getValue(),
+      browserLabelItem.getValue(),
+      cookiesAllowedItem.getValue(),
+      cookiesRequestedItem.getValue(),
+      cookieSitesItem.getValue(),
+    ]);
     const tabs = await browser.tabs.query({});
     const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
 
@@ -774,6 +896,9 @@ export class BrowserControl {
       paused,
       relayPort,
       label,
+      cookiesAllowed,
+      cookiesRequested,
+      cookieSites,
       apps,
     };
   }
