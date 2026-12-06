@@ -763,6 +763,81 @@ describe("another extension's frame blocking attaching", () => {
       expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("passes the original URL of a subframe redirected into another extension's page (via onCommitted or onBeforeNavigate)", async () => {
+    chrome.addTab({ id: 1, url: "https://app.example.com/" });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    const beforeNav = (frameId: number, url: string, parentFrameId = 0) =>
+      fakeBrowser.webNavigation.onBeforeNavigate.trigger({
+        tabId: 1,
+        frameId,
+        parentFrameId: frameId === 0 ? -1 : parentFrameId,
+        url,
+        processId: 1,
+        timeStamp: 1,
+      } as Browser.webNavigation.WebNavigationBaseCallbackDetails);
+    const committed = (frameId: number, url: string) =>
+      fakeBrowser.webNavigation.onCommitted.trigger({
+        tabId: 1,
+        frameId,
+        parentFrameId: frameId === 0 ? -1 : 0,
+        url,
+        processId: 1,
+        timeStamp: 2,
+        transitionType: "link",
+        transitionQualifiers: [],
+      } as unknown as Browser.webNavigation.WebNavigationTransitionCallbackDetails);
+
+    // Subframes from an earlier page are cleared only when a new top-level navigation commits
+    await beforeNav(9, "https://stale.example.com/");
+    await committed(0, "https://app.example.com/");
+    // Prerendered main frame (`parentFrameId === -1`) is ignored
+    await beforeNav(77, "https://prerender.example.com/", -1);
+
+    const widgetUrl = "https://widget.example.com/embed";
+    const foreignUrl =
+      "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/views/embed.html";
+    await beforeNav(42, widgetUrl);
+    // Uncommitted top-level nav (e.g. a download) must not clear tracked subframes
+    await beforeNav(0, "https://app.example.com/download.pdf");
+    // DNR redirect only surfaces the extension URL at `onCommitted`
+    await committed(42, foreignUrl);
+
+    chrome.debugger.attach.mockRejectedValueOnce(blocked());
+    Object.assign(fakeBrowser.webNavigation, {
+      getAllFrames: async () => [
+        { frameId: 0, url: "https://app.example.com/" },
+        { frameId: 42, url: foreignUrl },
+      ],
+    });
+    const sendMessage = vi.fn(async (_tabId, _message, { frameId }) => {
+      if (frameId === 0) {
+        return scan(1).result;
+      }
+      throw new Error("Could not establish connection");
+    });
+    Object.assign(fakeBrowser.tabs, { sendMessage });
+    const executeScript = vi.fn(async () => [scan(0)]);
+    Object.assign(fakeBrowser.scripting, { executeScript });
+
+    expect(
+      (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+    ).toBeUndefined();
+
+    expect(sendMessage).toHaveBeenCalledWith(
+      1,
+      { type: "browsermcp:removeExtensionFrames", urls: [widgetUrl] },
+      { frameId: 0 },
+    );
+    expect(executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 1, frameIds: [42] },
+        args: [fakeBrowser.runtime.id, [widgetUrl]],
+      }),
+    );
+    expect(chrome.attached.has(1)).toBe(true);
+  });
 });
 
 describe("what the daemon can't reach through an attached tab", () => {

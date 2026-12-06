@@ -37,6 +37,12 @@ type Listeners = {
   onChange: () => void;
 };
 
+type TrackedFrame = {
+  initialUrl: string;
+  currentUrl: string;
+  redirected: boolean;
+};
+
 /**
  * The tabs the debugger is attached to, in memory only: when the service worker restarts, the daemon attaches again. Attaches only when the daemon asks (`attach`), never because a tab is listed or grouped
  */
@@ -46,6 +52,8 @@ export class DebuggerSessions {
   #generation = 0;
   /** Each tab's `Input.*` commands, run one at a time */
   readonly #inputQueues = new Map<number, Promise<unknown>>();
+  /** In-memory only (lost on MV3 service worker restart): subframe URLs seen via `webNavigation`, so `removeExtensionFrames()` can still find iframes redirected to another extension whose DOM `src` kept the original URL */
+  readonly #trackedFrames = new Map<number, Map<number, TrackedFrame>>();
   readonly #listeners: Listeners;
   readonly #inputTimeoutMs: number;
 
@@ -62,7 +70,7 @@ export class DebuggerSessions {
     return this.#attached.has(tabId);
   }
 
-  /** Adds the `debugger` listeners. Call it synchronously when the background starts */
+  /** Adds the `debugger` and frame-tracking listeners. Call it synchronously when the background starts */
   addListeners(): () => void {
     const onEvent = (
       source: Browser.debugger.DebuggerSession,
@@ -88,12 +96,114 @@ export class DebuggerSessions {
       this.#listeners.onDetach(tabId, reason);
       this.#listeners.onChange();
     };
+    const onBeforeNavigate = (
+      details: Browser.webNavigation.WebNavigationBaseCallbackDetails,
+    ) => this.#recordFrameNavigation(details, false);
+    const onCommitted = (
+      details: Browser.webNavigation.WebNavigationTransitionCallbackDetails,
+    ) => this.#recordFrameNavigation(details, true);
+    const onTabRemoved = (tabId: number) =>
+      void this.#trackedFrames.delete(tabId);
+    const onTabReplaced = (_addedTabId: number, removedTabId: number) =>
+      void this.#trackedFrames.delete(removedTabId);
     browser.debugger.onEvent.addListener(onEvent);
     browser.debugger.onDetach.addListener(onDetach);
+    browser.webNavigation.onBeforeNavigate.addListener(onBeforeNavigate);
+    browser.webNavigation.onCommitted.addListener(onCommitted);
+    browser.tabs.onRemoved.addListener(onTabRemoved);
+    browser.tabs.onReplaced.addListener(onTabReplaced);
     return () => {
       browser.debugger.onEvent.removeListener(onEvent);
       browser.debugger.onDetach.removeListener(onDetach);
+      browser.webNavigation.onBeforeNavigate.removeListener(onBeforeNavigate);
+      browser.webNavigation.onCommitted.removeListener(onCommitted);
+      browser.tabs.onRemoved.removeListener(onTabRemoved);
+      browser.tabs.onReplaced.removeListener(onTabReplaced);
     };
+  }
+
+  #recordFrameNavigation(
+    {
+      tabId,
+      frameId,
+      parentFrameId,
+      url,
+    }: Browser.webNavigation.WebNavigationBaseCallbackDetails,
+    committed: boolean,
+  ): void {
+    if (frameId === 0) {
+      // Clear only on commit: a download, 204 or canceled navigation leaves the current page and its subframes intact
+      if (committed) {
+        this.#trackedFrames.delete(tabId);
+      }
+      return;
+    }
+    // Skip prerendered and fenced main frames (`parentFrameId === -1`)
+    if (parentFrameId === -1 || !url || url === "about:blank") {
+      return;
+    }
+    const ownId = browser.runtime.id;
+    if (isOtherExtensionUrl(url, ownId)) {
+      const entry = this.#trackedFrames.get(tabId)?.get(frameId);
+      if (entry) {
+        entry.redirected = true;
+      }
+      return;
+    }
+    if (url.startsWith(`chrome-extension://${ownId}/`)) {
+      return;
+    }
+    let tabFrames = this.#trackedFrames.get(tabId);
+    if (!tabFrames) {
+      tabFrames = new Map();
+      this.#trackedFrames.set(tabId, tabFrames);
+    }
+    const existing = tabFrames.get(frameId);
+    if (existing) {
+      existing.currentUrl = url;
+      if (committed) {
+        existing.redirected = false;
+      }
+      return;
+    }
+    // Evict oldest tracked subframe (FIFO) so long-lived SPAs keep tracking new frames
+    if (tabFrames.size >= 200) {
+      const oldest = tabFrames.keys().next().value;
+      if (oldest !== undefined) {
+        tabFrames.delete(oldest);
+      }
+    }
+    tabFrames.set(frameId, {
+      initialUrl: url,
+      currentUrl: url,
+      redirected: false,
+    });
+  }
+
+  #getRedirectedFrameUrls(
+    tabId: number,
+    listed: Browser.webNavigation.GetAllFrameResultDetails[] | null,
+  ): string[] {
+    const tabFrames = this.#trackedFrames.get(tabId);
+    if (!tabFrames?.size) {
+      return [];
+    }
+    const ownId = browser.runtime.id;
+    const live = new Map(
+      (listed ?? []).map((frame) => [frame.frameId, frame.url ?? ""]),
+    );
+    const urls = new Set<string>();
+    for (const [frameId, entry] of tabFrames) {
+      const liveUrl = live.get(frameId);
+      if (
+        entry.redirected ||
+        (liveUrl !== undefined && isOtherExtensionUrl(liveUrl, ownId))
+      ) {
+        urls.add(entry.initialUrl);
+        urls.add(entry.currentUrl);
+      }
+    }
+    return [...urls];
   }
 
   /**
@@ -111,7 +221,9 @@ export class DebuggerSessions {
           throw new Error(`Tab ${tabId} was released while attaching`);
         }
       };
-      await attachRemovingExtensionFrames(tabId, checkAllowed);
+      await attachRemovingExtensionFrames(tabId, checkAllowed, (listed) =>
+        this.#getRedirectedFrameUrls(tabId, listed),
+      );
       try {
         await checkAllowed();
       } catch (error) {
@@ -235,11 +347,20 @@ export class DebuggerSessions {
 
 const EXTENSION_URL = /^chrome-extension:\/\/([a-p]{32})\//;
 
+function isOtherExtensionUrl(url: string, ownId: string): boolean {
+  const match = EXTENSION_URL.exec(url);
+  return match !== null && match[1] !== ownId;
+}
+
 /** How long a frame's content script gets to answer the request to remove other extensions' frames */
 const FRAME_REPLY_TIMEOUT_MS = 2000;
 
 /** How often `attach()` removes other extensions' frames and tries again: a password manager may put its frame back right away */
 const MAX_FRAME_REMOVALS = 2;
+
+type RedirectedUrlLookup = (
+  listed: Browser.webNavigation.GetAllFrameResultDetails[] | null,
+) => string[];
 
 /**
  * Attaches the debugger. When another extension's frame blocks it, removes the frame from the page and tries again (up to `MAX_FRAME_REMOVALS` times), then explains the failure. `checkAllowed` runs before each removal and throws when agents may no longer use the tab (**Stop**, a navigation), so a page is never changed after that
@@ -247,6 +368,7 @@ const MAX_FRAME_REMOVALS = 2;
 async function attachRemovingExtensionFrames(
   tabId: number,
   checkAllowed: () => Promise<void>,
+  getRedirectedUrls: RedirectedUrlLookup,
 ): Promise<void> {
   const notes: string[] = [];
   for (let removals = 0; ; removals++) {
@@ -263,7 +385,10 @@ async function attachRemovingExtensionFrames(
         throw await describeAttachError(tabId, error, notes);
       }
       await checkAllowed();
-      const { removed, note } = await removeOtherExtensionFrames(tabId);
+      const { removed, note } = await removeOtherExtensionFrames(
+        tabId,
+        getRedirectedUrls,
+      );
       notes.push(note);
       if (removed === 0) {
         throw await describeAttachError(tabId, error, notes);
@@ -277,23 +402,25 @@ async function attachRemovingExtensionFrames(
  */
 async function removeOtherExtensionFrames(
   tabId: number,
+  getRedirectedUrls: RedirectedUrlLookup,
 ): Promise<{ removed: number; note: string }> {
   const listed = await browser.webNavigation
     .getAllFrames({ tabId })
     .catch(() => null);
   // An empty list is as good as none: a tab always has its top frame
   const frames = listed && listed.length > 0 ? listed : null;
+  const redirectedUrls = getRedirectedUrls(frames);
+  const message =
+    redirectedUrls.length > 0
+      ? { type: REMOVE_FRAMES_MESSAGE, urls: redirectedUrls }
+      : { type: REMOVE_FRAMES_MESSAGE };
   const asked = frames ?? [{ frameId: 0 }];
   const errors: string[] = [];
   const answers = await Promise.all(
     asked.map(async ({ frameId }): Promise<FrameScan | undefined> => {
       try {
         return await withTimeout(
-          browser.tabs.sendMessage(
-            tabId,
-            { type: REMOVE_FRAMES_MESSAGE },
-            { frameId },
-          ),
+          browser.tabs.sendMessage(tabId, message, { frameId }),
           FRAME_REPLY_TIMEOUT_MS,
         );
       } catch (error) {
@@ -320,7 +447,10 @@ async function removeOtherExtensionFrames(
         ? { tabId, frameIds: unanswered }
         : { tabId, allFrames: true },
       func: removeExtensionFrames,
-      args: [browser.runtime.id],
+      args:
+        redirectedUrls.length > 0
+          ? [browser.runtime.id, redirectedUrls]
+          : [browser.runtime.id],
     });
     return summarize(
       source,

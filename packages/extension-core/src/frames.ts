@@ -11,10 +11,25 @@ export interface FrameScan {
 export const REMOVE_FRAMES_MESSAGE = "browsermcp:removeExtensionFrames";
 
 /**
- * Runs in the page: removes the iframes and embeds of extensions other than `ownId`, also from open and closed shadow roots, where password managers put their inline menus (the shadow host goes too when the frame was all that was in it). Closed shadow roots need `chrome.dom`, which content scripts in the manifest have. Returns how many frames it removed and what it saw. Self-contained, since `scripting.executeScript()` serializes it
+ * Runs in the page: removes the iframes and embeds of extensions other than `ownId` (and any whose `src`/`data` matches `redirectedUrls`, for normal frames that were redirected into another extension's page after loading), also from open and closed shadow roots, where password managers put their inline menus (the shadow host goes too when the frame was all that was in it). Closed shadow roots need `chrome.dom`, which content scripts in the manifest have. Returns how many frames it removed and what it saw. Self-contained, since `scripting.executeScript()` serializes it
  */
-export function removeExtensionFrames(ownId: string): FrameScan {
+export function removeExtensionFrames(
+  ownId: string,
+  redirectedUrls: string[] = [],
+): FrameScan {
   const scheme = "chrome-extension://";
+  const stripHash = (raw: string) => raw.split("#", 1)[0] ?? raw;
+  const redirected = new Set(redirectedUrls.filter(Boolean).map(stripHash));
+  const isRedirected = (raw: string): boolean => {
+    if (redirected.size === 0 || !raw) {
+      return false;
+    }
+    try {
+      return redirected.has(stripHash(new URL(raw, document.baseURI).href));
+    } catch {
+      return redirected.has(stripHash(raw));
+    }
+  };
   const dom = (
     globalThis as {
       chrome?: {
@@ -53,7 +68,10 @@ export function removeExtensionFrames(ownId: string): FrameScan {
     for (const frame of root.querySelectorAll("iframe, frame, embed, object")) {
       const url = frame.getAttribute("src") ?? frame.getAttribute("data") ?? "";
       iframes++;
-      if (url.startsWith(scheme) && !url.startsWith(`${scheme}${ownId}/`)) {
+      if (
+        (url.startsWith(scheme) && !url.startsWith(`${scheme}${ownId}/`)) ||
+        isRedirected(url)
+      ) {
         frame.remove();
         removed++;
       } else if (!/^https?:/.test(url)) {
