@@ -7,11 +7,12 @@ import { REMOVE_FRAMES_MESSAGE, removeExtensionFrames } from "./frames";
  */
 export function handleFrameRemovalRequests(): void {
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    const payload = message as { type?: unknown; urls?: string[] } | null;
     if (
       sender.id === browser.runtime.id &&
-      (message as { type?: unknown } | null)?.type === REMOVE_FRAMES_MESSAGE
+      payload?.type === REMOVE_FRAMES_MESSAGE
     ) {
-      sendResponse(removeExtensionFrames(browser.runtime.id));
+      sendResponse(removeExtensionFrames(browser.runtime.id, payload.urls));
     }
   });
 }
