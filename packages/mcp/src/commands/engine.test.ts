@@ -585,6 +585,18 @@ get text getByRole('listitem').first()`,
     expect(text).toContain(`saved to ${path.join(h.root, "shot.jpg")}`);
   });
 
+  it("gives a screenshot the time --timeout asks for", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/big")}`);
+    expect(await h.run(s, "screenshot --timeout 20000")).toContain("JPEG");
+    expect(await h.run(s, "screenshot --timeout 0")).toContain(
+      "The screenshot took over 0 s. Give it longer with --timeout <ms>",
+    );
+    expect(await h.run(s, "screenshot --timeout soon")).toContain(
+      "--timeout takes milliseconds",
+    );
+  });
+
   it("saves the page as a PDF, without overwriting a file it named itself", async () => {
     const s = session();
     await h.run(s, `goto ${u("/scroll")}`);
