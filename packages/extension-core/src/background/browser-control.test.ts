@@ -763,6 +763,123 @@ describe("another extension's frame blocking attaching", () => {
       expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("lets go of a tab whose commands Chrome refuses without ending the session, and reports it detached", async () => {
+    chrome.addTab({ id: 1 });
+    const { ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    const executeScript = vi.fn(async () => [scan(1)]);
+    Object.assign(fakeBrowser.scripting, { executeScript });
+    chrome.debugger.sendCommand.mockRejectedValueOnce(blocked());
+    // Chrome refuses to detach too, until the frame is gone
+    chrome.debugger.detach.mockRejectedValueOnce(blocked());
+
+    const { error } = await request(ws, {
+      method: "cdp",
+      params: { tabId: 1, method: "Runtime.evaluate" },
+    });
+    expect(error).toMatch(
+      /Chrome refused Runtime\.evaluate in tab 1 for another extension's frame/,
+    );
+    expect(executeScript).toHaveBeenCalledTimes(2);
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(2);
+    expect(chrome.attached.has(1)).toBe(false);
+    expect(events(ws, "detached")).toEqual([
+      { tabId: 1, reason: "target_closed" },
+    ]);
+    // Until the daemon attaches again, commands fail at once
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: { tabId: 1, method: "Runtime.evaluate" },
+        })
+      ).error,
+    ).toMatch(/isn't attached/);
+
+    expect(
+      (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+    ).toBeUndefined();
+    expect(chrome.attached.has(1)).toBe(true);
+  });
+
+  it("lets go of the tab once for commands refused at the same time", async () => {
+    chrome.addTab({ id: 1 });
+    const { ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    Object.assign(fakeBrowser.scripting, {
+      executeScript: vi.fn(async () => [scan(1)]),
+    });
+    chrome.debugger.sendCommand.mockRejectedValue(blocked());
+
+    const answers = await Promise.all(
+      ["Runtime.evaluate", "DOM.getDocument", "Input.insertText"].map(
+        (method) =>
+          request(ws, { method: "cdp", params: { tabId: 1, method } }),
+      ),
+    );
+    for (const { error } of answers) {
+      expect(error).toMatch(/Chrome refused .* another extension's frame/);
+    }
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1);
+    expect(events(ws, "detached")).toEqual([
+      { tabId: 1, reason: "target_closed" },
+    ]);
+  });
+
+  it("keeps trying to let go of a tab whose frame keeps coming back, so the debugging bar goes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      chrome.addTab({ id: 1 });
+      const { ws } = await startPaired(await createDaemonKey());
+      await request(ws, { method: "attach", params: { tabId: 1 } });
+      const executeScript = vi.fn(async () => [scan(1)]);
+      Object.assign(fakeBrowser.scripting, { executeScript });
+      chrome.debugger.sendCommand.mockRejectedValueOnce(blocked());
+      let frameThere = true;
+      chrome.debugger.detach.mockImplementation(async ({ tabId }) => {
+        if (frameThere) {
+          throw blocked();
+        }
+        chrome.attached.delete(tabId!);
+      });
+
+      expect(
+        (
+          await request(ws, {
+            method: "cdp",
+            params: { tabId: 1, method: "Runtime.evaluate" },
+          })
+        ).error,
+      ).toMatch(/Chrome refused/);
+      // Removing the frame and detaching, a bounded number of times
+      expect(chrome.debugger.detach).toHaveBeenCalledTimes(3);
+      expect(chrome.attached.has(1)).toBe(true);
+      expect(events(ws, "detached")).toEqual([
+        { tabId: 1, reason: "target_closed" },
+      ]);
+
+      // The daemon's attach tries again, and explains why it can't
+      const { error } = await request(ws, {
+        method: "attach",
+        params: { tabId: 1 },
+      });
+      expect(error).toMatch(/another extension's frame on the page blocks it/);
+      expect(error).toMatch(/kept the tab's earlier debugger session/);
+      expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
+
+      // Once the page stops adding the frame, the timer lets go
+      frameThere = false;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(chrome.attached.has(1)).toBe(false);
+      expect(
+        (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+      ).toBeUndefined();
+      expect(chrome.attached.has(1)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("what the daemon can't reach through an attached tab", () => {

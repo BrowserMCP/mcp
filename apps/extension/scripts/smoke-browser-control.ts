@@ -455,6 +455,34 @@ get text #out`,
   );
 
   await section(
+    "a chrome-extension:// frame the page adds, which makes Chrome refuse commands without detaching",
+    async () => {
+      const page = await context.newPage();
+      await page.goto(fixtures.url("/ext-frame-invalid"));
+      const tabId = await tabIdOf(page.url());
+      // The frame's URL doesn't load, so Chrome keeps the session but refuses every command: the extension removes the frame, detaches and the daemon attaches again
+      const result = await call(
+        alpha,
+        `tab select ${tabId}\nclick #add\nget title\nfill #name "Jane"\nget value #name`,
+      );
+      log(result.text);
+      expect(!result.isError, result.text);
+      expect(result.text.includes("Invalid frame page"), result.text);
+      expect(result.text.includes("Jane"), result.text);
+      expect(
+        (await page.locator("iframe").count()) === 0,
+        "the chrome-extension://invalid/ frame should be gone",
+      );
+      expect(
+        (await page.locator("#name").inputValue()) === "Jane",
+        "the fill should land",
+      );
+      await call(alpha, `tab select ${alphaTab}`);
+      await page.close();
+    },
+  );
+
+  await section(
     "uploads and screenshot paths, relative to the MCP root or absolute",
     async () => {
       const inside = await call(
@@ -1402,6 +1430,11 @@ more.onclick = () => requestAnimationFrame(() => new IntersectionObserver((entri
     "/ext-frame-sticky": page(
       "Extension frame that comes back page",
       "<h1>A page where another extension puts its frame back</h1>",
+    ),
+    // Any page can add a frame like this one; it doesn't load, which makes Chrome refuse the debugger's commands rather than end its session
+    "/ext-frame-invalid": page(
+      "Invalid frame page",
+      `<label>Name <input id="name"></label><button id="add" onclick="const f = document.createElement('iframe'); f.src = 'chrome-extension://invalid/'; document.body.append(f)">Add a frame</button>`,
     ),
     "/ext-frame-shadow": page(
       "Extension frame in shadow page",

@@ -46,6 +46,10 @@ export class DebuggerSessions {
   #generation = 0;
   /** Each tab's `Input.*` commands, run one at a time */
   readonly #inputQueues = new Map<number, Promise<unknown>>();
+  /** Tabs being let go of because Chrome refused their commands (`#releaseBlocked()`) */
+  readonly #releasing = new Map<number, Promise<void>>();
+  /** Tabs whose session Chrome wouldn't let go of (`#releaseBlocked()`), with how many more times a timer tries again. `attach()` and `detachAll()` try too */
+  readonly #stuck = new Map<number, number>();
   readonly #listeners: Listeners;
   readonly #inputTimeoutMs: number;
 
@@ -103,6 +107,12 @@ export class DebuggerSessions {
     tabId: number,
     verify: () => Promise<void> = async () => {},
   ): Promise<ExtensionRequestMap["attach"]["result"]> {
+    await this.#releasing.get(tabId);
+    if (this.#stuck.has(tabId) && !(await this.#letGoOfStuck(tabId))) {
+      throw await describeAttachError(tabId, blockedError(), [
+        "Chrome kept the tab's earlier debugger session, which it refuses while the frame is there",
+      ]);
+    }
     if (!this.#attached.has(tabId)) {
       const generation = this.#generation;
       const checkAllowed = async () => {
@@ -140,11 +150,36 @@ export class DebuggerSessions {
   /** Detaches every tab, including ones still attaching (**Stop**, or the daemon disconnected) */
   async detachAll(): Promise<void> {
     this.#generation++;
-    await Promise.all([...this.#attached].map((tabId) => this.detach(tabId)));
+    await Promise.all([
+      ...[...this.#attached].map((tabId) => this.detach(tabId)),
+      ...[...this.#stuck.keys()].map((tabId) => this.#letGoOfStuck(tabId)),
+    ]);
   }
 
-  /** Sends a CDP command to an attached tab, or one of its child sessions. `Input.*` commands wait for the tab's previous ones, and fail after `INPUT_TIMEOUT_MS` (so a hung one doesn't block the tab's next ones) */
-  async send({
+  /**
+   * Sends a CDP command to an attached tab, or one of its child sessions. `Input.*` commands wait for the tab's previous ones, and fail after `INPUT_TIMEOUT_MS` (so a hung one doesn't block the tab's next ones).
+   *
+   * When Chrome refuses the command for another extension's frame in the page, it lets go of the tab (`#releaseBlocked()`) and fails the command, which the daemon sees as a detach, as if Chrome had ended the session
+   */
+  async send(params: ExtensionRequestMap["cdp"]["params"]): Promise<unknown> {
+    try {
+      return await this.#send(params);
+    } catch (error) {
+      const { tabId, method } = params;
+      if (
+        !isBlockedByExtensionFrame(error) ||
+        !(this.#attached.has(tabId) || this.#releasing.has(tabId))
+      ) {
+        throw error;
+      }
+      await this.#releaseBlocked(tabId);
+      throw new Error(
+        `Chrome refused ${method} in tab ${tabId} for another extension's frame in the page (${errorMessage(error)}), so the debugger detached from the tab to attach again without the frame`,
+      );
+    }
+  }
+
+  async #send({
     tabId,
     sessionId,
     method,
@@ -174,6 +209,58 @@ export class DebuggerSessions {
         this.#inputQueues.delete(tabId);
       }
     }
+  }
+
+  /**
+   * Lets go of a tab whose commands Chrome refuses for another extension's frame in the page, which it does without ending the session when the frame's URL doesn't load (a resource the extension doesn't make web-accessible, or `chrome-extension://invalid/`, which any page can add). Chrome refuses to detach too while the frame is there, so it removes the frame first. Then it reports the tab detached (`target_closed`), so the daemon attaches again, which removes the frame if it came back. When Chrome still won't let go, a timer, `attach()` and `detachAll()` try again, so Chrome's debugging bar doesn't stay on the tab
+   */
+  #releaseBlocked(tabId: number): Promise<void> {
+    const pending = this.#releasing.get(tabId);
+    if (pending) {
+      return pending;
+    }
+    // Its commands fail at once from now on, and Chrome's own `onDetach` for it is ignored
+    this.#attached.delete(tabId);
+    this.#inputQueues.delete(tabId);
+    const releasing = (async () => {
+      if (!(await letGoOfBlockedSession(tabId))) {
+        this.#stuck.set(tabId, MAX_STUCK_RETRIES);
+        this.#retryStuckLater(tabId);
+      }
+      this.#listeners.onDetach(tabId, "target_closed");
+      this.#listeners.onChange();
+    })().finally(() => this.#releasing.delete(tabId));
+    this.#releasing.set(tabId, releasing);
+    return releasing;
+  }
+
+  /** Tries once more to let go of a tab Chrome kept the session of. Returns whether it's let go of */
+  async #letGoOfStuck(tabId: number): Promise<boolean> {
+    if (!this.#stuck.has(tabId)) {
+      return true;
+    }
+    if (!(await letGoOfBlockedSession(tabId))) {
+      return false;
+    }
+    this.#stuck.delete(tabId);
+    return true;
+  }
+
+  #retryStuckLater(tabId: number): void {
+    setTimeout(() => {
+      const left = this.#stuck.get(tabId);
+      if (left === undefined || this.#attached.has(tabId)) {
+        return;
+      }
+      void this.#letGoOfStuck(tabId).then((released) => {
+        if (!released && left > 1 && this.#stuck.has(tabId)) {
+          this.#stuck.set(tabId, left - 1);
+          this.#retryStuckLater(tabId);
+        } else if (!released) {
+          this.#stuck.delete(tabId);
+        }
+      });
+    }, STUCK_RETRY_MS);
   }
 
   async #withInputTimeout(
@@ -235,6 +322,45 @@ export class DebuggerSessions {
 
 const EXTENSION_URL = /^chrome-extension:\/\/([a-p]{32})\//;
 
+/** How often `#releaseBlocked()` removes other extensions' frames and tries to detach again, before leaving it to a timer: a page may put its frame back right away */
+const MAX_DETACH_ATTEMPTS = 3;
+
+/** How long the timer waits between tries to let go of a tab Chrome kept the session of, and how many times it tries */
+const STUCK_RETRY_MS = 2000;
+const MAX_STUCK_RETRIES = 15;
+
+/** Chrome's error for a command, attach or detach refused for another extension's frame in the page: "Cannot access a chrome-extension:// URL of different extension" */
+function isBlockedByExtensionFrame(error: unknown): boolean {
+  return errorMessage(error).includes("chrome-extension://");
+}
+
+function blockedError(): Error {
+  return new Error(
+    "Cannot access a chrome-extension:// URL of different extension",
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Removes other extensions' frames from the tab and detaches, up to `MAX_DETACH_ATTEMPTS` times, since Chrome refuses to detach while such a frame is there. Returns whether Chrome let go (a detach that fails for another reason, such as a closed tab or a session Chrome already ended, counts)
+ */
+async function letGoOfBlockedSession(tabId: number): Promise<boolean> {
+  for (let attempt = 0; attempt < MAX_DETACH_ATTEMPTS; attempt++) {
+    await removeOtherExtensionFrames(tabId).catch(() => {});
+    const released = await browser.debugger.detach({ tabId }).then(
+      () => true,
+      (error: unknown) => !isBlockedByExtensionFrame(error),
+    );
+    if (released) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** How long a frame's content script gets to answer the request to remove other extensions' frames */
 const FRAME_REPLY_TIMEOUT_MS = 2000;
 
@@ -254,8 +380,7 @@ async function attachRemovingExtensionFrames(
       await browser.debugger.attach({ tabId }, PROTOCOL_VERSION);
       return;
     } catch (error) {
-      const blocked =
-        error instanceof Error && error.message.includes("chrome-extension://");
+      const blocked = isBlockedByExtensionFrame(error);
       if (!blocked || removals >= MAX_FRAME_REMOVALS) {
         if (blocked) {
           notes.push(`the frame was still there after ${removals} removals`);
