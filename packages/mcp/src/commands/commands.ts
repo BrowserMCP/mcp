@@ -266,6 +266,7 @@ function jpegSize(data: Buffer): { width: number; height: number } | null {
 const SCREENSHOT_MAX_SIDE = 1568;
 
 async function screenshot(ctx: StepContext) {
+  const timeoutMs = timeoutFlag(ctx.args, hiddenTabs.screenshotTimeoutMs);
   const page = await ctx.page();
   const t = ctx.args.positional[0]
     ? parseTarget(ctx.args.positional[0].text)
@@ -326,10 +327,7 @@ async function screenshot(ctx: StepContext) {
     });
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new StepError("timeout")),
-        hiddenTabs.screenshotTimeoutMs,
-      );
+      timer = setTimeout(() => reject(new StepError("timeout")), timeoutMs);
     });
     try {
       data = Buffer.from(
@@ -340,7 +338,7 @@ async function screenshot(ctx: StepContext) {
       if (!(error instanceof StepError)) throw error;
       throw new StepError(
         (await hiddenTabs.isVisible(page))
-          ? `The screenshot took over ${hiddenTabs.screenshotTimeoutMs / 1000} s`
+          ? `The screenshot took over ${timeoutMs / 1000} s. Give it longer with --timeout <ms>`
           : HIDDEN_TAB_MESSAGE,
       );
     } finally {
@@ -1037,9 +1035,9 @@ export const COMMANDS: CommandDef[] = [
     name: "screenshot",
     reads: true,
     usage:
-      "screenshot [<target>] [--full] [--path <file>]   # JPEG, longest side ≤ 1568 px",
-    help: "Adds a JPEG of the viewport (or the element, or the full page) to the result, longest side ≤ 1568 px. --path also saves it, overwriting an existing file (paths: absolute, under ~, or relative to your MCP root or working directory).",
-    flags: { full: false, path: true },
+      "screenshot [<target>] [--full] [--path <file>] [--timeout <ms>]   # JPEG, longest side ≤ 1568 px",
+    help: "Adds a JPEG of the viewport (or the element, or the full page) to the result, longest side ≤ 1568 px. --path also saves it, overwriting an existing file (paths: absolute, under ~, or relative to your MCP root or working directory). Times out after 5 s; change it with --timeout <ms> (up to 60000).",
+    flags: { full: false, path: true, timeout: true },
     maxArgs: 1,
     run: screenshot,
   },
