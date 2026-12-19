@@ -55,6 +55,17 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
       )}
       {view && (
         <div className="border-t px-4 py-3">
+          <CookieSites
+            cookiesAllowed={view.cookiesAllowed}
+            cookieSites={view.cookieSites}
+            onRemove={(host) =>
+              run(() => sendBrowserControlMessage("removeCookieSite", { host }))
+            }
+          />
+        </div>
+      )}
+      {view && (
+        <div className="border-t px-4 py-3">
           <PortSetting
             // Remounts with the saved port, so the field shows it
             key={view.relayPort ?? "default"}
@@ -114,6 +125,56 @@ function LabelSetting({
         connected.
       </p>
     </form>
+  );
+}
+
+/**
+ * Sites whose cookies an AI app has read. Remove takes that site back to **Allow cookies**.
+ */
+function CookieSites({
+  cookiesAllowed,
+  cookieSites,
+  onRemove,
+}: {
+  cookiesAllowed: boolean;
+  cookieSites: string[];
+  onRemove: (host: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <h2 className="font-medium">Cookie sites</h2>
+      {cookieSites.length > 0 ? (
+        <ul className="space-y-1">
+          {cookieSites.map((site) => (
+            <li
+              key={site}
+              className="flex items-center gap-2 rounded-md bg-muted ps-2.5"
+            >
+              <span className="min-w-0 flex-1 truncate py-1 font-mono text-xs">
+                {site}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={`Remove ${site}`}
+                onClick={() => onRemove(site)}
+              >
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {cookiesAllowed ? "No site yet." : "None."}
+        </p>
+      )}
+      <p className="text-xs text-muted-foreground">
+        {cookiesAllowed
+          ? "Sites whose cookies an AI app has read. Remove a site to be asked before its cookies are read again."
+          : "Sites show up here after you click Allow cookies and an AI app reads them."}
+      </p>
+    </div>
   );
 }
 

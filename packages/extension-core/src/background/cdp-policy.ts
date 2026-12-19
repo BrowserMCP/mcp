@@ -1,14 +1,9 @@
 /**
- * CDP commands the extension never relays, whatever the daemon asks, because they reach beyond the attached page: other sites' cookies and storage (which would leak without any navigation), other tabs and targets, and requests to any URL with the user's cookies. Playwright's page handling and the daemon's commands don't need them: Playwright sends `Storage.*Cookies` only for `context.cookies()`, `addCookies()` and `clearCookies()`, `Network.loadNetworkResource` only for the bodies of prefetch and service worker responses, and `Network.clearBrowserCache` when routing stops, none of which the engine uses. Raw `cdp` (`--caps cdp`) gets the same refusal
+ * CDP commands the extension never relays, whatever the daemon asks, because they reach beyond the attached page: other sites' storage, other tabs and targets, and requests to any URL with the user's cookies. Playwright's page handling and the daemon's commands don't need them: `Network.loadNetworkResource` is only for the bodies of prefetch and service worker responses, and `Network.clearBrowserCache` when routing stops, none of which the engine uses. Raw `cdp` (`--caps cdp`) gets the same refusal.
+ *
+ * Cookie commands (`Network.*Cookie*` and `Storage.*Cookies`) are separate. They stay refused until the user clicks **Allow cookies** in the popup. That choice is stored, and afterwards those commands are relayed as asked, including other sites' cookies and HttpOnly ones.
  */
 const DENIED_METHODS = new Set([
-  // Cookies of every site, or of the URLs asked for
-  "Network.getAllCookies",
-  "Network.getCookies",
-  "Network.setCookie",
-  "Network.setCookies",
-  "Network.deleteCookies",
-  "Network.clearBrowserCookies",
   "Network.clearBrowserCache",
   // Fetches any URL with the user's cookies, without CORS
   "Network.loadNetworkResource",
@@ -27,7 +22,7 @@ const DENIED_METHODS = new Set([
   "Target.setRemoteLocations",
 ]);
 
-/** Domains that take any origin or storage key as a parameter: cookies, storage, IndexedDB, Cache Storage and local storage of other sites */
+/** Domains that take any origin or storage key as a parameter: storage, IndexedDB, Cache Storage and local storage of other sites. Cookie methods of `Storage` are listed separately */
 const DENIED_DOMAINS = new Set([
   "Storage",
   "IndexedDB",
@@ -35,11 +30,48 @@ const DENIED_DOMAINS = new Set([
   "DOMStorage",
 ]);
 
-/** Why the extension refuses this CDP command, or `null` when it relays it */
-export function getDeniedCdpMessage(method: string): string | null {
+/**
+ * Cookie reads and writes. Refused until **Allow cookies**, then relayed with whatever URLs the daemon asks for
+ */
+const COOKIE_METHODS = new Set([
+  "Network.getAllCookies",
+  "Network.getCookies",
+  "Network.setCookie",
+  "Network.setCookies",
+  "Network.deleteCookies",
+  "Network.clearBrowserCookies",
+  "Storage.getCookies",
+  "Storage.setCookies",
+  "Storage.clearCookies",
+]);
+
+const OTHER_SITES = (method: string) =>
+  `Browser MCP doesn't allow ${method}: it reaches other sites or tabs`;
+
+/** Why a cookie command is refused before the user clicks **Allow cookies** */
+export function cookiesAllowMessage(method: string): string {
+  return `Browser MCP doesn't allow ${method} until you click Allow cookies in the Browser MCP popup. That choice is remembered`;
+}
+
+/** Whether this CDP command reads or writes cookies */
+export function isCookieCdpMethod(method: string): boolean {
+  return COOKIE_METHODS.has(method);
+}
+
+/**
+ * Why the extension refuses this CDP command, or `null` when it relays it.
+ * `cookiesAllowed` is the stored **Allow cookies** choice
+ */
+export function getDeniedCdpMessage(
+  method: string,
+  options?: { cookiesAllowed?: boolean },
+): string | null {
+  if (isCookieCdpMethod(method)) {
+    return options?.cookiesAllowed ? null : cookiesAllowMessage(method);
+  }
   const domain = method.split(".")[0];
   if (DENIED_METHODS.has(method) || DENIED_DOMAINS.has(domain)) {
-    return `Browser MCP doesn't allow ${method}: it reaches other sites or tabs`;
+    return OTHER_SITES(method);
   }
   return null;
 }

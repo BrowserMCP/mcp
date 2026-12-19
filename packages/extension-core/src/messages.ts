@@ -17,6 +17,10 @@ export type BrowserControlMessages = {
   resumeAgents: { input: void; output: void };
   /** **Allow**: trusts the connected Browser MCP server's key (pairing) */
   allowDaemon: { input: { publicKey: string }; output: void };
+  /** **Allow cookies**: remembers that cookie commands may run, and restores sites removed in Settings that this prompt is for */
+  allowCookies: { input: void; output: void };
+  /** Removes a site from the cookie list. The next cookie command for it asks for **Allow cookies** again */
+  removeCookieSite: { input: { host: string }; output: void };
   /** Sets the port to look for the Browser MCP server on (its `--port`), or `null` for the default ports */
   setRelayPort: { input: { port: number | null }; output: void };
   /** Names this browser profile for agents when several are connected (`ExtensionState.label`), or unsets the name with `null` or an empty one. Trimmed and capped (`normalizeBrowserLabel()`) */
@@ -87,6 +91,9 @@ export function handleBrowserControlMessages(
     stopAgents: (_, sender) => fromPopup(sender).stop(),
     resumeAgents: (_, sender) => fromPopup(sender).resume(),
     allowDaemon: ({ publicKey }, sender) => fromPopup(sender).allow(publicKey),
+    allowCookies: (_, sender) => fromPopup(sender).allowCookies(),
+    removeCookieSite: ({ host }, sender) =>
+      fromPopup(sender).removeCookieSite(host),
     setRelayPort: ({ port }, sender) => fromPopup(sender).setRelayPort(port),
     setBrowserLabel: ({ label }, sender) => fromPopup(sender).setLabel(label),
     switchToTab: ({ tabId }, sender) => fromPopup(sender).switchToTab(tabId),
