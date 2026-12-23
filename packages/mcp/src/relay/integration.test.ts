@@ -342,9 +342,11 @@ describe("several browsers through the relay", () => {
     // Earlier tests' tabs stay open, so these are told by their query
     await extension.openTab(fixtures.url("/form?two"));
     await second.openTab(fixtures.url("/?two"));
+    const formId = await publicId("b1", fixtures.url("/form?two"));
+    const homeId = await publicId("b2", fixtures.url("/?two"));
     const [form, home] = await Promise.all([
-      relay.backend.page(await publicId("b1", fixtures.url("/form?two"))),
-      relay.backend.page(await publicId("b2", fixtures.url("/?two"))),
+      relay.backend.page(formId),
+      relay.backend.page(homeId),
     ]);
     // Two Playwright connections, one per browser
     expect(form.context().browser()).not.toBe(home.context().browser());
