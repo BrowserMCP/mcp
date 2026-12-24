@@ -35,6 +35,7 @@ export const MORE_COMMANDS = [
   "console",
   "requests",
   "request",
+  "cookies",
 ];
 
 /** Named only, and only for sessions with the capability */

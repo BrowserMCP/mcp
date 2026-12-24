@@ -319,6 +319,16 @@ export async function serveFixtures(): Promise<{
         return send(200, REPO);
       case "/login":
         return send(200, LOGIN);
+      case "/cookies":
+        // Path is /cookies so the jar doesn't leak into other fixture pages. One cookie is HttpOnly, which document.cookie cannot see
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "visible=from-document; Path=/cookies",
+            "auth_token=http-only-secret; Path=/cookies; HttpOnly",
+          ],
+        });
+        return res.end(page("Cookies", "<h1>Cookies</h1>"));
       case "/account":
         return send(
           200,
