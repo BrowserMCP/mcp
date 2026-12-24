@@ -7,6 +7,7 @@ import {
   REMOVE_FRAMES_MESSAGE,
   removeExtensionFrames,
 } from "../frames";
+import { AgentBlockedError } from "./agent-blocked";
 
 /** The CDP version `debugger.attach()` asks for */
 const PROTOCOL_VERSION = "1.3";
@@ -294,7 +295,8 @@ export class DebuggerSessions {
         ),
       new Promise((resolve) => setTimeout(resolve, 1000)),
     ]).catch(() => undefined);
-    throw new Error(
+    throw new AgentBlockedError(
+      "inputTimeout",
       `${method} didn't finish in ${this.#inputTimeoutMs / 1000} s${typeof visibility === "string" ? ` (the tab is ${visibility})` : ""}. Chrome doesn't take input in a tab it isn't rendering`,
     );
   }
@@ -537,11 +539,15 @@ async function describeAttachError(
     notes.length > 0 ? ` (Removing the frame: ${notes.join("; ")})` : "";
   const message = error instanceof Error ? error.message : String(error);
   if (!message.includes("chrome-extension://")) {
-    return new Error(`Couldn't attach to tab ${tabId}: ${message}`);
+    return new AgentBlockedError(
+      "attachFailed",
+      `Couldn't attach to tab ${tabId}: ${message}`,
+    );
   }
   const extensionIds = await findOtherExtensionFrames(tabId);
   if (extensionIds.length === 0) {
-    return new Error(
+    return new AgentBlockedError(
+      "otherExtension",
       `Couldn't attach to tab ${tabId}: another extension's frame on the page blocks it. Ask the user to turn off extensions that add frames to this site (e.g. password managers' inline menus) and try again${detail}`,
     );
   }
@@ -550,7 +556,8 @@ async function describeAttachError(
       ? `${KNOWN_EXTENSIONS[id]} (${id})`
       : `the extension https://chromewebstore.google.com/detail/${id}`,
   );
-  return new Error(
+  return new AgentBlockedError(
+    "otherExtension",
     `Couldn't attach to tab ${tabId}: a frame of ${names.join(" and ")} on the page blocks it. Ask the user to turn that extension off for this site (in its settings, or "This can read and change site data" → "When you click the extension" in chrome://extensions) and try again${detail}`,
   );
 }

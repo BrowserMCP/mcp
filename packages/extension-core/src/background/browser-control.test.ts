@@ -1308,25 +1308,148 @@ describe("the badge", () => {
 });
 
 describe("hooks", () => {
-  it("passes connecting and pairing to onEvent, and each activity to onActivity", async () => {
+  it("passes connecting and pairing to onEvent", async () => {
     const onEvent = vi.fn();
-    const onActivity = vi.fn();
-    const { ws } = await startPaired(await createDaemonKey(), {
-      onEvent,
-      onActivity,
-    });
+    await startPaired(await createDaemonKey(), { onEvent });
 
     expect(onEvent).toHaveBeenCalledWith(
       "daemon connected",
       expect.objectContaining({ paired: false }),
     );
     expect(onEvent).toHaveBeenCalledWith("daemon paired", undefined);
-    await request(ws, { method: "activity", params: { appId: "a" } });
-    expect(onActivity).toHaveBeenCalledOnce();
   });
 
-  it("stays connected when onEvent throws, and answers activity when onActivity fails", async () => {
+  it("calls onActivity once per tool call, with its app, when its first command works", async () => {
+    chrome.addTab({ id: 1 });
+    chrome.addTab({ id: 2 });
+    const onActivity = vi.fn();
+    const { ws } = await startPaired(await createDaemonKey(), { onActivity });
+    for (const [tabId, id] of [
+      [1, "a"],
+      [2, "b"],
+    ] as const) {
+      await request(ws, {
+        method: "groupTab",
+        params: { tabId, app: { id, name: id } },
+      });
+      await request(ws, { method: "attach", params: { tabId } });
+    }
+    const send = (tabId: number, method = "Runtime.evaluate") =>
+      request(ws, { method: "cdp", params: { tabId, method } });
+    const startCall = (appId: string) =>
+      request(ws, { method: "activity", params: { appId } });
+
+    // Starting a call isn't using the browser yet, nor is a refused command or another app's
+    await startCall("a");
+    await send(1, "Storage.getCookies");
+    await send(2);
+    expect(onActivity).not.toHaveBeenCalled();
+
+    await Promise.all([send(1), send(1)]);
+    await send(1);
+    expect(onActivity.mock.calls).toEqual([["a"]]);
+
+    await startCall("b");
+    await startCall("a");
+    await send(2);
+    await send(1);
+    expect(onActivity.mock.calls).toEqual([["a"], ["b"], ["a"]]);
+  });
+
+  it("counts a call whose only command comes before activity is answered", async () => {
+    chrome.addTab({ id: 1 });
+    const onActivity = vi.fn();
+    const { ws } = await startPaired(await createDaemonKey(), { onActivity });
+
+    await Promise.all([
+      request(ws, { method: "activity", params: { appId: "a" } }),
+      request(ws, { method: "activateTab", params: { tabId: 1 } }),
+    ]);
+
+    await vi.waitFor(() => expect(onActivity.mock.calls).toEqual([["a"]]));
+  });
+
+  it("counts a tab opened or closed, and a tab with no app when one app started", async () => {
+    chrome.addTab({ id: 1 });
+    chrome.addTab({ id: 2 });
+    const onActivity = vi.fn();
+    const { ws } = await startPaired(await createDaemonKey(), { onActivity });
+    const startCall = (appId: string) =>
+      request(ws, { method: "activity", params: { appId } });
+
+    await startCall("a");
+    await request(ws, {
+      method: "createTab",
+      params: { app: { id: "a", name: "A" } },
+    });
+    await vi.waitFor(() => expect(onActivity).toHaveBeenCalledTimes(1));
+
+    await request(ws, {
+      method: "groupTab",
+      params: { tabId: 1, app: { id: "a", name: "A" } },
+    });
+    await startCall("a");
+    await request(ws, { method: "closeTab", params: { tabId: 1 } });
+    await vi.waitFor(() => expect(onActivity).toHaveBeenCalledTimes(2));
+
+    await startCall("b");
+    await request(ws, { method: "activateTab", params: { tabId: 2 } });
+    await vi.waitFor(() => expect(onActivity).toHaveBeenLastCalledWith("b"));
+  });
+
+  it("reports why an agent was blocked, and not a tab that's gone", async () => {
+    chrome.addTab({ id: 1 });
+    chrome.addTab({ id: 2, url: "chrome://settings/" });
+    const onEvent = vi.fn();
+    const { ws } = await startPaired(await createDaemonKey(), {
+      onEvent,
+      inputTimeoutMs: 50,
+    });
+    const reasons = () =>
+      onEvent.mock.calls
+        .filter(([event]) => event === "agent blocked")
+        .map(([, properties]) => (properties as { reason: string }).reason);
+
+    await request(ws, { method: "attach", params: { tabId: 99 } });
+    expect(reasons()).toEqual([]);
+
+    await request(ws, { method: "attach", params: { tabId: 2 } });
+    await request(ws, {
+      method: "createTab",
+      params: { url: "chrome://settings/", app: { id: "a", name: "A" } },
+    });
+    chrome.debugger.attach.mockRejectedValueOnce(new Error("No luck"));
+    // No frame found to remove
+    Object.assign(fakeBrowser.webNavigation, { getAllFrames: async () => [] });
+    Object.assign(fakeBrowser.scripting, { executeScript: async () => [] });
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    chrome.debugger.attach.mockRejectedValueOnce(
+      new Error(
+        "Cannot access a chrome-extension:// URL of different extension",
+      ),
+    );
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    chrome.debugger.sendCommand.mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+    await request(
+      ws,
+      { method: "cdp", params: { tabId: 1, method: "Input.insertText" } },
+      3000,
+    );
+    expect(reasons()).toEqual([
+      "pageNotAllowed",
+      "pageNotAllowed",
+      "attachFailed",
+      "otherExtension",
+      "inputTimeout",
+    ]);
+  });
+
+  it("stays connected when onEvent throws, and answers commands when onActivity fails", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
+    chrome.addTab({ id: 1 });
     const { control, ws } = await startPaired(await createDaemonKey(), {
       onEvent: () => {
         throw new Error("Analytics are down");
@@ -1340,11 +1463,12 @@ describe("hooks", () => {
       state: "connected",
       pairing: "paired",
     });
-    const response = await request(ws, {
-      method: "activity",
-      params: { appId: "a" },
-    });
-    expect(response).not.toHaveProperty("error");
+    for (const req of [
+      { method: "activity", params: { appId: "a" } },
+      { method: "activateTab", params: { tabId: 1 } },
+    ] as const) {
+      expect(await request(ws, req)).not.toHaveProperty("error");
+    }
   });
 });
 

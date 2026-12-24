@@ -33,6 +33,7 @@ import type {
   BrowserControlView,
   ConnectionStatus,
 } from "../types";
+import { AgentBlockedError } from "./agent-blocked";
 import { updateBadge } from "./badge";
 import { getDeniedCdpMessage, getNavigationUrl } from "./cdp-policy";
 import { RelayConnection, type Welcome } from "./connection";
@@ -74,11 +75,13 @@ type Daemon = { publicKey: string; code: string | null; paired: boolean };
  * - `daemon connected`: `{ protocol, daemonVersion, paired }`, on each connection to a daemon that proved its key
  * - `daemon connection failed`: `{ reason, daemonVersion? }`, when the connection's status turns into a failure (`updateServer`, `updateExtension`, `anotherBrowser`, `untrusted`) or a 0.1.x server is found (`outdatedServer`). Once per change, not per retry
  * - `daemon paired`: the user clicked **Allow**
+ * - `agent blocked`: `{ reason }` (`AgentBlockedReason`), each time an agent couldn't use a page
  */
 export type BrowserControlEvent =
   | "daemon connected"
   | "daemon connection failed"
-  | "daemon paired";
+  | "daemon paired"
+  | "agent blocked";
 
 export type BrowserControlOptions = {
   fetch?: typeof fetch;
@@ -89,8 +92,10 @@ export type BrowserControlOptions = {
   legacyPortOverride?: boolean;
   /** Called with each `BrowserControlEvent`. Browser control sends nothing anywhere itself */
   onEvent?: (event: BrowserControlEvent, properties?: object) => void;
-  /** Called for each batch of agent actions that worked (the daemon's `activity`), e.g. to count towards asking for a review */
-  onActivity?: () => void | Promise<void>;
+  /**
+   * Called at most once per tool call that used the browser, with the AI app's ID (`AppInfo.id`): when the first command on a page or tab works after the daemon's `activity`, which it sends before running the call. A call that never reached a page isn't counted; one that failed after reaching it (e.g. a button that isn't there) is, since only the daemon knows
+   */
+  onActivity?: (appId: string) => void | Promise<void>;
 };
 
 /**
@@ -105,6 +110,8 @@ export class BrowserControl {
   #stateTimer: ReturnType<typeof setTimeout> | undefined;
   #onEvent: BrowserControlOptions["onEvent"];
   #onActivity: BrowserControlOptions["onActivity"];
+  /** The apps whose tool call started (`activity`) and hasn't used a page yet */
+  readonly #startedApps = new Set<string>();
 
   constructor(options: BrowserControlOptions = {}) {
     const {
@@ -168,6 +175,7 @@ export class BrowserControl {
       setLegacyServer: (present) => this.#setLegacyServer(present),
       onDisconnect: () => {
         this.#daemon = null;
+        this.#startedApps.clear();
         void this.debugger.detachAll();
         void this.#updateBadge();
       },
@@ -297,6 +305,51 @@ export class BrowserControl {
   }
 
   async #handleRequest(request: ExtensionRequest): Promise<unknown> {
+    // Looked up as it starts, since `closeTab` forgets the tab's app, but not awaited: that could let a later `Input.*` command overtake this one
+    const app = this.#startedApps.size > 0 && this.#getStartedApp(request);
+    try {
+      const result = await this.#runRequest(request);
+      if (app) {
+        void this.#noteUsed(app);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof AgentBlockedError) {
+        this.#report("agent blocked", { reason: error.reason });
+      }
+      throw error;
+    }
+  }
+
+  /** Reports the app's started tool call as one that used the browser, once however many of its commands run at a time */
+  async #noteUsed(app: Promise<string | null>): Promise<void> {
+    const appId = await app.catch(() => null);
+    if (appId !== null && this.#startedApps.delete(appId)) {
+      await this.#reportActivity(appId);
+    }
+  }
+
+  /** The app whose started tool call this request is part of: the tab's app, or the only one that started when the tab has none. `null` for a request that uses no page, or another app's */
+  async #getStartedApp(request: ExtensionRequest): Promise<string | null> {
+    switch (request.method) {
+      case "createTab":
+        return request.params.app.id;
+      case "cdp":
+      case "closeTab":
+      case "activateTab": {
+        const { tabApps } = await appGroupsItem.getValue();
+        const tabApp = tabApps[request.params.tabId];
+        if (tabApp !== undefined) {
+          return tabApp;
+        }
+        return this.#startedApps.size === 1 ? [...this.#startedApps][0]! : null;
+      }
+      default:
+        return null;
+    }
+  }
+
+  async #runRequest(request: ExtensionRequest): Promise<unknown> {
     const daemon = this.#daemon;
     if (!daemon?.paired) {
       throw new Error(pairingRequiredMessage(daemon?.code ?? undefined));
@@ -305,10 +358,10 @@ export class BrowserControl {
       case "detach":
         return this.debugger.detach(request.params.tabId);
       case "activity":
+        // First, since the daemon doesn't wait for the answer before it sends the call's commands
+        this.#startedApps.add(request.params.appId);
         await lastActiveAppItem.setValue(request.params.appId);
         await this.#updateBadge();
-        // Each batch of agent actions that worked counts towards asking for a review
-        await this.#reportActivity();
         return;
     }
     if (await pausedItem.getValue()) {
@@ -364,7 +417,10 @@ export class BrowserControl {
   async #requireAllowedUrl(url: string): Promise<void> {
     const rules = await getExposureRules();
     if (!isExposedUrl(url, rules.fileAccess)) {
-      throw new Error(`Agents can't open ${url}: it's a browser page`);
+      throw new AgentBlockedError(
+        "pageNotAllowed",
+        `Agents can't open ${url}: it's a browser page`,
+      );
     }
   }
 
@@ -389,13 +445,15 @@ export class BrowserControl {
     if (isExposedTab(tab, rules)) {
       // Only normal windows' tabs are reported (`getState()`), and the debugger can't attach in popups. Asked of `tabs.query()` as `getState()` does, not `windows.get()`, which Android Chromium browsers (Kiwi, Cromite) can't answer, though their tabs are in a normal window
       if (!normalTabs.some((normal) => normal.id === tabId)) {
-        throw new Error(
+        throw new AgentBlockedError(
+          "pageNotAllowed",
           `Agents can't use tab ${tabId}: it isn't in a normal window`,
         );
       }
       return tab;
     }
-    throw new Error(
+    throw new AgentBlockedError(
+      "pageNotAllowed",
       `Agents can't use tab ${tabId}: ${
         tab.incognito && !rules.incognitoAccess
           ? "it's incognito, and the extension isn't allowed in incognito"
@@ -444,10 +502,10 @@ export class BrowserControl {
     }
   }
 
-  /** Calls `onActivity`, whose errors never fail the daemon's `activity` request: the agent's actions worked */
-  async #reportActivity(): Promise<void> {
+  /** Calls `onActivity`, whose errors never fail the daemon's request: the agent's command worked */
+  async #reportActivity(appId: string): Promise<void> {
     try {
-      await this.#onActivity?.();
+      await this.#onActivity?.(appId);
     } catch (error) {
       console.warn("Couldn't report activity", error);
     }
