@@ -2,7 +2,6 @@ import type { CDPSession, Page } from "playwright-core";
 import type { WebSocket } from "ws";
 
 import {
-  type ExposedTab,
   type ExtensionState,
   MAX_BROWSERS,
   NO_EXTENSION_MESSAGE,
@@ -290,7 +289,7 @@ export class RelayBackend implements BrowserBackend {
     }
     slot = this.confirm(slot, connection, state.tabs);
     if (slot.unverified.size > 0) {
-      this.retireReused(slot, state.tabs);
+      this.retireReused(slot, state);
     }
     // Only a paired state carries them (never `hello`'s), so one without a label means the user cleared it
     slot.userLabel = state.label?.trim() || undefined;
@@ -304,13 +303,21 @@ export class RelayBackend implements BrowserBackend {
     return slot;
   }
 
-  /** After a browser reconnects: retires the public IDs of its tabs whose Chrome IDs now name other tabs, as after Chrome restarted (it numbers tabs anew). A tab that was open when the browser left, with the URL it had then, is taken for the same tab (its service worker restarted); a tab that wasn't open then, or shows another URL, gets a new public ID, and the old one fails as a closed tab's. An empty URL (a tab still loading) proves nothing either way, so such a tab is checked again with the next state */
-  private retireReused(slot: BrowserSlot, tabs: ExposedTab[]) {
-    for (const tab of tabs) {
+  /** Chrome can reuse tab IDs after a browser restart. Without a matching session, keep the URL check and defer loading tabs until their URLs arrive. */
+  private retireReused(slot: BrowserSlot, state: ExtensionState) {
+    const sameSession =
+      slot.sessionWhenLeft !== undefined &&
+      slot.sessionWhenLeft === state.browserSessionId;
+    for (const tab of state.tabs) {
       if (!slot.unverified.has(tab.tabId)) {
         continue;
       }
       const before = slot.urlsWhenLeft.get(tab.tabId);
+      // Chrome tab IDs are unique within a browser session, even across redirects.
+      if (sameSession && before !== undefined) {
+        slot.unverified.delete(tab.tabId);
+        continue;
+      }
       if (before === "" || tab.url === "") {
         continue;
       }
@@ -430,6 +437,13 @@ export class RelayBackend implements BrowserBackend {
     if (slot.connection !== connection) {
       return;
     }
+    const { browserSessionId, pairing } = connection.state;
+    slot.sessionWhenLeft =
+      slot.browserId &&
+      pairing === "paired" &&
+      isValidBrowserId(browserSessionId)
+        ? browserSessionId
+        : undefined;
     slot.urlsWhenLeft = new Map(slot.tabs().map((tab) => [tab.tabId, tab.url]));
     slot.connection = null;
     slot.unconfirmed = false;

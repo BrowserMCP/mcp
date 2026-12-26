@@ -1,5 +1,7 @@
 import { storage } from "wxt/utils/storage";
 
+import { createBrowserId } from "@browsermcp/protocol";
+
 import type { ConnectionStatus, TabGroupColor } from "./types";
 
 /*
@@ -65,6 +67,12 @@ export const relayPortItem = storage.defineItem<number | null>(
 export const browserIdItem = storage.defineItem<string | null>(
   "local:browserId",
   { fallback: null },
+);
+
+/** Chrome tab IDs survive service worker restarts within this browser session. */
+export const browserSessionIdItem = storage.defineItem<string>(
+  "session:browserSessionId",
+  { init: createBrowserId },
 );
 
 /** The name the user gave this browser profile in the popup's settings (`ExtensionState.label`), trimmed and capped (`normalizeBrowserLabel()`), or null */

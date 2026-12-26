@@ -1614,6 +1614,29 @@ describe("this browser profile (several browsers on one daemon)", () => {
     expect(await browserIdItem.getValue()).toBe(browserId);
   });
 
+  it("identifies the browser session across worker restarts only after pairing", async () => {
+    const key = await createDaemonKey();
+    const first = await startPaired(key);
+    const { browserSessionId } = await latestState(first.ws);
+    expect(isValidBrowserId(browserSessionId)).toBe(true);
+
+    async function reconnect() {
+      stopServiceWorker();
+      const { ws } = await start();
+      expect(ws.messages("hello")[0].state).not.toHaveProperty(
+        "browserSessionId",
+      );
+      await welcome(ws, key);
+      return (await latestState(ws)).browserSessionId;
+    }
+
+    expect(await reconnect()).toBe(browserSessionId);
+    await fakeBrowser.storage.session.clear();
+    const next = await reconnect();
+    expect(isValidBrowserId(next)).toBe(true);
+    expect(next).not.toBe(browserSessionId);
+  });
+
   it("sends the label in state, at once when it changes", async () => {
     const key = await createDaemonKey();
     const { ws, control } = await startPaired(key);
