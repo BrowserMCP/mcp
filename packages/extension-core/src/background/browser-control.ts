@@ -20,6 +20,7 @@ import {
   appGroupsItem,
   browserIdItem,
   browserLabelItem,
+  browserSessionIdItem,
   connectionStatusItem,
   lastActiveAppItem,
   lastFocusedAtItem,
@@ -837,17 +838,19 @@ export class BrowserControl {
   }
 }
 
-/** What a paired daemon's `state` says about this browser profile: its name and when it was last focused, each only once there is one */
+/** Profile and browser session information shared only with a paired daemon. */
 async function getProfileState(): Promise<
-  Pick<ExtensionState, "label" | "lastFocusedAt">
+  Pick<ExtensionState, "label" | "lastFocusedAt" | "browserSessionId">
 > {
-  const [stored, lastFocusedAt] = await Promise.all([
+  const [stored, lastFocusedAt, browserSessionId] = await Promise.all([
     browserLabelItem.getValue(),
     lastFocusedAtItem.getValue(),
+    browserSessionIdItem.getValue(),
   ]);
   // Normalized again, in case it was set some other way (the service worker's console)
   const label = normalizeBrowserLabel(stored);
   return {
+    browserSessionId,
     ...(label && { label }),
     ...(lastFocusedAt !== null && { lastFocusedAt }),
   };

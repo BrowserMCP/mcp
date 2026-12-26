@@ -662,33 +662,65 @@ describe("RelayBackend with several browsers", () => {
     expect(activity(first)).toBe(1);
   });
 
-  it("retires tab IDs that name other tabs when a browser comes back (Chrome restarted)", async () => {
+  async function navigateWhileDisconnected(before?: string, after?: string) {
     const browserId = createBrowserId();
     const { second, secondTab, secondId } = await connectTwo({
-      second: { browserId },
+      second: { browserId, browserSessionId: before },
     });
     await second.disconnect();
-    // While it's away, its tab with that Chrome ID shows another page, as a tab of a restarted Chrome would
+    // The tab navigates while the extension is away. Chrome reports the same tab ID on reconnect.
     const { sessionId } = await chromium2.send<{ sessionId: string }>(
       "Target.attachToTarget",
       { targetId: second.tabs.get(secondTab)!.targetId, flatten: true },
     );
-    const other = "data:text/html,%3Ctitle%3EOther%3C%2Ftitle%3E";
+    const other = "data:text/html,%3Ctitle%3EOther%3C%2Ftitle%3E" + browserId;
     await chromium2.send("Page.navigate", { url: other }, sessionId);
     await chromium2.send("Target.detachFromTarget", { sessionId });
-    await connect({ chromium: chromium2, windowId: 2, browserId });
+    const again = await connect({
+      chromium: chromium2,
+      windowId: 2,
+      browserId,
+      browserSessionId: after,
+      pairing: "pending",
+    });
+    again.allow();
     await waitUntil(() =>
       relay.backend.tabs().some((tab) => tab.url === other),
     );
-    // The old ID is a closed tab's; the tab gets a new one
-    expect(relay.backend.tabClosed(secondId)).toBe(true);
-    await expect(relay.backend.page(secondId)).rejects.toThrow(
-      noSuchTabMessage(secondId, "Chrome 2"),
-    );
-    expect(
-      relay.backend.tabs().find((tab) => tab.url === other)?.tabId,
-    ).not.toBe(secondId);
+    const currentId = relay.backend
+      .tabs()
+      .find((tab) => tab.url === other)!.tabId;
+    return { again, secondId, secondTab, currentId };
+  }
+
+  it("keeps a redirected tab's public ID across a service worker restart", async () => {
+    const session = createBrowserId();
+    const { again, secondId, secondTab, currentId } =
+      await navigateWhileDisconnected(session, session);
+    expect(currentId).toBe(secondId);
+    await relay.backend.closeTab(secondId);
+    await waitUntil(() => !again.tabs.has(secondTab));
   });
+
+  it.each([
+    ["Chrome restarted", createBrowserId(), createBrowserId()],
+    ["legacy extension", undefined, undefined],
+    ["invalid session ID", "bad", "bad"],
+  ] as const)(
+    "retires a reused tab ID after the URL changes (%s)",
+    async (_, before, after) => {
+      const { secondId, currentId } = await navigateWhileDisconnected(
+        before,
+        after,
+      );
+      // The old ID is a closed tab's; the tab gets a new one
+      expect(relay.backend.tabClosed(secondId)).toBe(true);
+      await expect(relay.backend.page(secondId)).rejects.toThrow(
+        noSuchTabMessage(secondId, "Chrome 2"),
+      );
+      expect(currentId).not.toBe(secondId);
+    },
+  );
 
   it("puts a browser whose old connection stopped answering back in its slot, without a browserId", async () => {
     await relay.close();
