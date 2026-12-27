@@ -1,7 +1,7 @@
 /**
  * The `browser` tool's commands. Each has a one-line `usage` for the tool's description and a `help` text for `help <command>`.
  */
-import type { CDPSession, Page } from "playwright-core";
+import type { CDPSession, FileChooser, Page } from "playwright-core";
 
 import {
   click,
@@ -27,7 +27,12 @@ import {
   StepError,
 } from "@/commands/output";
 import type { FlagSpec, ParsedArgs, Token } from "@/commands/parser";
-import { download, DOWNLOAD_MAX_BYTES, pdf } from "@/commands/save";
+import {
+  download,
+  DOWNLOAD_MAX_BYTES,
+  formatBytes,
+  pdf,
+} from "@/commands/save";
 import {
   find,
   findByRef,
@@ -755,14 +760,43 @@ export const COMMANDS: CommandDef[] = [
       const t = target(ctx.args);
       const paths = ctx.args.positional.slice(1).map((token) => token.text);
       if (!paths.length) throw new StepError("Missing <path>");
-      const files = [];
-      for (const path of paths) {
-        try {
-          files.push(await ctx.io.readFile(path));
-        } catch (error) {
-          throw new StepError((error as Error).message);
+      let localPaths: string[] | null = ctx.io.resolveFile ? [] : null;
+      if (localPaths && ctx.io.resolveFile) {
+        for (const p of paths) {
+          try {
+            const resolved = await ctx.io.resolveFile(p);
+            if (resolved === null) {
+              localPaths = null;
+              break;
+            }
+            localPaths.push(resolved);
+          } catch (error) {
+            throw new StepError((error as Error).message);
+          }
         }
       }
+      let files: Awaited<ReturnType<StepContext["io"]["readFile"]>>[] | null =
+        null;
+      if (!localPaths) {
+        files = [];
+        let totalBytes = 0;
+        for (const p of paths) {
+          try {
+            const file = await ctx.io.readFile(p);
+            totalBytes += file.buffer.length;
+            if (totalBytes > DOWNLOAD_MAX_BYTES) {
+              throw new StepError(
+                `Upload payload is over ${formatBytes(DOWNLOAD_MAX_BYTES)} (${formatBytes(totalBytes)}): update @browsermcp/mcp so large files attach directly without sending their bytes over CDP`,
+              );
+            }
+            files.push(file);
+          } catch (error) {
+            if (error instanceof StepError) throw error;
+            throw new StepError((error as Error).message);
+          }
+        }
+      }
+      const uploadInput = localPaths ?? files!;
       const locator = await resolveOne(page, t);
       const isFileInput = await locator.evaluate(
         (el) => el instanceof HTMLInputElement && el.type === "file",
@@ -770,7 +804,9 @@ export const COMMANDS: CommandDef[] = [
         { timeout: ACTION_TIMEOUT_MS },
       );
       if (isFileInput) {
-        await locator.setInputFiles(files, { timeout: ACTION_TIMEOUT_MS });
+        await locator.setInputFiles(uploadInput, {
+          timeout: ACTION_TIMEOUT_MS,
+        });
         return;
       }
       const chooser = page.waitForEvent("filechooser", {
@@ -778,13 +814,15 @@ export const COMMANDS: CommandDef[] = [
       });
       chooser.catch(() => {});
       await click(page, await preparePointer(locator, t.source));
+      let fileChooser: FileChooser;
       try {
-        await (await chooser).setFiles(files);
+        fileChooser = await chooser;
       } catch {
         throw new StepError(
           `Clicking ${t.source} didn't open a file chooser. Target the <input type=file>`,
         );
       }
+      await fileChooser.setFiles(uploadInput, { timeout: ACTION_TIMEOUT_MS });
     },
   },
   {

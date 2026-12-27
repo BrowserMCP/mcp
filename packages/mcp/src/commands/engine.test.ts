@@ -530,6 +530,59 @@ get text getByRole('listitem').first()`,
     expect(await h.run(s, "upload #file ../missing.txt")).toContain("ENOENT");
   });
 
+  it("uploads a large file to a hidden input via local path without reading its bytes over RPC", async () => {
+    const bigPath = path.join(h.root, "archive.zip");
+    const size = 12 * 1024 * 1024;
+    writeFileSync(bigPath, Buffer.alloc(size, 0x5a));
+    const readFile = vi.fn(async () => {
+      throw new Error("readFile should not be called when resolveFile works");
+    });
+    const s = h.openSession("test-app", [], {
+      resolveFile: async (file) => path.resolve(h.root, file),
+      readFile,
+      writeFile: async () => "",
+    });
+    await h.run(s, `goto ${u("/upload")}`);
+    await h.run(
+      s,
+      `eval "() => { const el = document.createElement('input'); el.type = 'file'; el.accept = '.zip'; el.style.display = 'none'; el.addEventListener('change', () => { document.getElementById('out').textContent = [...el.files].map(f => f.name + ':' + f.size).join(','); }); document.body.appendChild(el); }"`,
+    );
+    const out = await h.run(
+      s,
+      `upload "input[type=file][accept='.zip']" archive.zip\nget text #out`,
+    );
+    expect(out).toContain(`archive.zip:${size}`);
+    expect(readFile).not.toHaveBeenCalled();
+    // Subsequent calls on the same session work immediately
+    expect(await h.run(s, "tab list")).toContain("Upload");
+  });
+
+  it("falls back to readFile when resolveFile is absent and rejects oversized fallback payloads", async () => {
+    const s = h.openSession("test-app", [], {
+      readFile: async (file) =>
+        file === "huge.zip"
+          ? {
+              name: "huge.zip",
+              mimeType: "application/zip",
+              buffer: Buffer.alloc(26 * 1024 * 1024),
+            }
+          : {
+              name: "small.txt",
+              mimeType: "text/plain",
+              buffer: Buffer.from("hello"),
+            },
+      writeFile: async () => "",
+    });
+    await h.run(s, `goto ${u("/upload")}`);
+    expect(await h.run(s, "upload #file small.txt\nget text #out")).toContain(
+      "small.txt:5",
+    );
+    const oversized = await h.call(s, "upload #file huge.zip");
+    expect(oversized.isError).toBe(true);
+    expect(oversized.text).toContain("over 25 MB");
+    expect(await h.run(s, "get title")).toContain("Upload");
+  });
+
   it("evaluates functions and expressions in the page", async () => {
     const s = session();
     await h.run(s, `goto ${u("/misc")}`);
@@ -896,12 +949,13 @@ const currentTabId = async (s: string) =>
   Number(/\* (\d+)/.exec(await h.run(s, "tab list"))?.[1]);
 
 describe("steps that hang", () => {
-  it("abandons a step that never finishes and frees its tab", async () => {
+  it("abandons a step that never finishes, logs the timeout, and frees its tab", async () => {
     const s = session();
     await h.run(s, `goto ${u("/misc")}`);
     const tabId = await currentTabId(s);
     const defaults = { ...stepLimits };
     stepLimits.defaultMs = 1000;
+    const logsBefore = h.logs.length;
     try {
       const { text, isError } = await h.call(
         s,
@@ -912,6 +966,11 @@ describe("steps that hang", () => {
         '✗ step 1: eval "() => new Promise(() => {})" — Timed out after 1 s',
       );
       expect(text).toContain("Step 2 not run");
+      expect(
+        h.logs
+          .slice(logsBefore)
+          .some((line) => /step timed out eval/.test(line)),
+      ).toBe(true);
     } finally {
       Object.assign(stepLimits, defaults);
     }
@@ -921,6 +980,26 @@ describe("steps that hang", () => {
     expect(await h.run(other, `tab select ${tabId}\nget title`)).toContain(
       "Misc",
     );
+  });
+
+  it("releases the session lock when a call or queued waiter is aborted", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    const first = new AbortController();
+    const second = new AbortController();
+    const firstCall = h.call(s, `eval "() => new Promise(() => {})"`, {
+      signal: first.signal,
+    });
+    const secondCall = h.call(s, "get title", { signal: second.signal });
+    const thirdCall = h.run(s, "get title");
+    await new Promise((r) => setTimeout(r, 100));
+    // Abort the queued waiter first, then the active holder
+    second.abort(new Error("second aborted"));
+    await expect(secondCall).rejects.toThrow("second aborted");
+    first.abort(new Error("first aborted"));
+    await expect(firstCall).rejects.toThrow("first aborted");
+    // The third call must acquire the session lock and finish cleanly
+    expect(await thirdCall).toContain("Misc");
   });
 
   it("refuses wait and goto while a dialog is open, and answers it after", async () => {

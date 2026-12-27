@@ -36,10 +36,10 @@ import {
 import { RelayServer } from "@/relay/server";
 import type { Logger } from "@/utils/log";
 import {
+  errorMessage,
   RpcPeer,
   seconds,
   TOOL_CALL_TIMEOUT_MS,
-  withTimeout,
 } from "@/utils/rpc";
 
 export type DaemonOptions = {
@@ -57,6 +57,8 @@ export type DaemonOptions = {
   extensionIds?: readonly string[];
   /** How long one `tools/call` may run (`TOOL_CALL_TIMEOUT_MS`) */
   toolCallTimeoutMs?: number;
+  /** How often the daemon pings `/client` WebSockets to detect dead thin processes (30 s) */
+  clientPingIntervalMs?: number;
 };
 
 /** Another daemon already holds the port: this one exits and the thin processes use that one */
@@ -77,6 +79,7 @@ export type Daemon = {
 
 const IDLE_EXIT_MS = 10 * 60 * 1000;
 const SHUTDOWN_BUSY_WAIT_MS = 60_000;
+const CLIENT_PING_INTERVAL_MS = 30_000;
 
 /**
  * The daemon: binds the first free port of 9010–9012 (skipping ports other programs hold, never killing them), writes `daemon.json`, serves the relay, and runs one session per thin process over `/client`. Exits 10 minutes after the last session leaves, or when a newer thin process asks (`POST /shutdown`)
@@ -124,8 +127,22 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 
   const onClient = (ws: WebSocket) => {
-    const timeout = setTimeout(() => ws.close(1008, "Expected hello"), 10_000);
-    ws.once("close", () => clearTimeout(timeout));
+    ws.on("error", (error) => log("Client socket error:", error));
+    let terminateTimer: NodeJS.Timeout | undefined;
+    const timeout = setTimeout(() => {
+      ws.close(1008, "Expected hello");
+      terminateTimer = setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          ws.terminate();
+        }
+      }, 1000);
+      terminateTimer.unref?.();
+    }, 10_000);
+    timeout.unref?.();
+    ws.once("close", () => {
+      clearTimeout(timeout);
+      clearTimeout(terminateTimer);
+    });
     ws.once("message", (data) => {
       clearTimeout(timeout);
       let hello: ClientHello;
@@ -165,18 +182,62 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         sessionId,
       };
       ws.send(JSON.stringify(welcome));
+      const activeCalls = new Set<AbortController>();
       const peer = new RpcPeer<DaemonToClientMethods, ClientToDaemonMethods>(
         ws,
         {
           "tools/list": async () => ({ tools: engine.tools(sessionId) }),
-          "tools/call": async ({ name, arguments: args }) =>
-            await withTimeout(
-              engine.callTool(sessionId, name, args),
-              options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS,
-              `The call didn't finish within ${seconds(options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`,
-            ),
+          "tools/call": async ({ name, arguments: args }) => {
+            const timeoutMs = options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS;
+            const message = `The call didn't finish within ${seconds(timeoutMs)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`;
+            const controller = new AbortController();
+            activeCalls.add(controller);
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              const call = engine.callTool(sessionId, name, args, {
+                signal: controller.signal,
+              });
+              call.catch(() => {});
+              return await Promise.race([
+                call,
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => {
+                    log(
+                      `Session ${sessionId}: tools/call (${name}) timed out after ${seconds(timeoutMs)}`,
+                    );
+                    const error = new Error(message);
+                    controller.abort(error);
+                    reject(error);
+                  }, timeoutMs);
+                }),
+              ]);
+            } finally {
+              clearTimeout(timer);
+              activeCalls.delete(controller);
+            }
+          },
         },
       );
+      let alive = true;
+      ws.on("pong", () => {
+        alive = true;
+      });
+      ws.on("message", () => {
+        alive = true;
+      });
+      const pingTimer = setInterval(() => {
+        if (!alive) {
+          log(`Session ${sessionId} stopped answering pings; closing`);
+          ws.terminate();
+          return;
+        }
+        alive = false;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.ping();
+        }
+      }, options.clientPingIntervalMs ?? CLIENT_PING_INTERVAL_MS);
+      pingTimer.unref?.();
+
       const app = appFromClient(hello.client);
       log(
         `Session ${sessionId} opened: ${app.name} (${hello.client.name} ${hello.client.version ?? ""}, thin ${hello.version}, pid ${hello.pid})`,
@@ -188,6 +249,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         app,
         capabilities: hello.capabilities ?? [],
         io: {
+          async resolveFile(path) {
+            try {
+              const result = await peer.request("resolveFile", { path });
+              return result.path;
+            } catch (error) {
+              if (errorMessage(error) === "Unknown method: resolveFile") {
+                return null;
+              }
+              throw error;
+            }
+          },
           async readFile(path) {
             const file = await peer.request("readFile", { path });
             return {
@@ -207,6 +279,11 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         },
       });
       ws.on("close", () => {
+        clearInterval(pingTimer);
+        for (const controller of activeCalls) {
+          controller.abort(new Error("Session closed"));
+        }
+        activeCalls.clear();
         sessions.delete(sessionId);
         log(`Session ${sessionId} closed`);
         engine

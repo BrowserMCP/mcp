@@ -82,6 +82,8 @@ type Session = SessionInfo & {
   browser: string | null;
   /** `browser` was chosen with `browser use`: while it's away, new tabs fail rather than open elsewhere */
   browserChosen: boolean;
+  /** In-flight calls on this session, aborted if the session closes */
+  activeCalls: Set<AbortController>;
 };
 
 export const createCommandEngine: CreateCommandEngine = ({
@@ -159,6 +161,7 @@ class Engine implements CommandEngine {
       openedTabs: [],
       browser: null,
       browserChosen: false,
+      activeCalls: new Set(),
     });
   }
 
@@ -166,6 +169,10 @@ class Engine implements CommandEngine {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    for (const controller of session.activeCalls) {
+      controller.abort(new Error("Session closed"));
+    }
+    session.activeCalls.clear();
     for (const tabId of session.tabs) {
       if (!this.inUse(tabId)) await this.releaseTab(tabId);
     }
@@ -184,6 +191,7 @@ class Engine implements CommandEngine {
     sessionId: string,
     name: string,
     args: Record<string, unknown> | undefined,
+    options?: { signal?: AbortSignal },
   ): Promise<CallToolResult> {
     const session = this.sessions.get(sessionId);
     if (!session) return errorResult(`Unknown session ${sessionId}`);
@@ -211,44 +219,89 @@ class Engine implements CommandEngine {
       );
     }
     const lines = checked as CheckedLine[];
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(options?.signal?.reason);
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        controller.abort(options.signal.reason);
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+    const { signal } = controller;
+    session.activeCalls.add(controller);
     this.inFlight++;
     session.lastCall = Date.now();
     // A session's calls run one at a time; each step holds its tab's lock (`lockTab`), so calls on a tab from any session don't interleave
-    const releaseSession = await this.acquire(`session:${session.id}`);
-    const tabLock: TabLock = { tabId: null, release: null };
+    let releaseSession: (() => void) | undefined;
+    const tabLock: TabLock = { tabId: null, release: null, closed: false };
     try {
-      return await this.run(session, lines, tabLock);
+      releaseSession = await this.acquire(`session:${session.id}`, signal);
+      return await raceAbort(this.run(session, lines, tabLock, signal), signal);
     } finally {
+      tabLock.closed = true;
       tabLock.release?.();
-      releaseSession();
+      tabLock.release = null;
+      releaseSession?.();
       this.inFlight--;
+      session.activeCalls.delete(controller);
+      options?.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
-  /** Waits for the lock and returns its release */
-  private async acquire(key: string): Promise<() => void> {
+  /** Waits for the lock and returns its release. An aborted waiter steps out of the queue immediately so later callers aren't blocked */
+  private async acquire(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
     const previous = this.locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => (release = resolve));
     const chained = previous.then(() => mine);
     this.locks.set(key, chained);
-    await previous;
-    return () => {
+    let released = false;
+    const unlock = () => {
+      if (released) return;
+      released = true;
       release();
       if (this.locks.get(key) === chained) this.locks.delete(key);
     };
+    try {
+      await raceAbort(previous, signal);
+    } catch (error) {
+      unlock();
+      throw error;
+    }
+    if (signal?.aborted) {
+      unlock();
+      throw abortError(signal);
+    }
+    return unlock;
   }
 
   /** Holds the lock of the session's current tab (and only it), moving it when a step changed tabs */
-  private async lockTab(session: Session, lock: TabLock) {
+  private async lockTab(session: Session, lock: TabLock, signal?: AbortSignal) {
     for (;;) {
+      if (lock.closed || signal?.aborted) {
+        throw abortError(signal);
+      }
       const tabId = this.currentTab(session);
       if (tabId === lock.tabId) return;
       lock.release?.();
       lock.release = null;
       lock.tabId = tabId;
       if (tabId === null) return;
-      lock.release = await this.acquire(`tab:${tabId}`);
+      const release = await this.acquire(`tab:${tabId}`, signal);
+      if (lock.closed || signal?.aborted) {
+        release();
+        throw abortError(signal);
+      }
+      lock.release = release;
       // The tab may have closed while this call waited
       if (this.currentTab(session) === tabId) return;
     }
@@ -258,12 +311,15 @@ class Engine implements CommandEngine {
     session: Session,
     lines: CheckedLine[],
     tabLock: TabLock,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
     // A tab the user dragged in since the last call
     this.takePending(session);
     const onlyHelp = lines.every((line) => line.def.name === "help");
     if (!onlyHelp) {
-      await this.backend.whenReady?.(session.current);
+      if (this.backend.whenReady) {
+        await raceAbort(this.backend.whenReady(session.current), signal);
+      }
       const unavailable = this.backend.unavailableReason();
       if (unavailable) return errorResult(unavailable);
       if (this.backend.paused) return errorResult(PAUSED_MESSAGE);
@@ -272,7 +328,7 @@ class Engine implements CommandEngine {
     session.openedTabs = [];
     const out: string[] = [];
     const images: ImageContent[] = [];
-    await this.lockTab(session, tabLock);
+    await this.lockTab(session, tabLock, signal);
     const start = await this.pageInfo(session);
     let failed = false;
     let stoppedBy: string | null = null;
@@ -299,16 +355,21 @@ class Engine implements CommandEngine {
     };
 
     for (const line of lines) {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
       const notes: string[] = [];
       const printed: string[] = [];
       const { def, args, echo } = line;
       const name = def.name;
       try {
-        await this.lockTab(session, tabLock);
+        await this.lockTab(session, tabLock, signal);
         let tabId = this.currentTab(session);
         let state = tabId === null ? undefined : this.states.get(tabId);
         // The step a dialog interrupted, once the user answered the dialog in Chrome
-        if (state?.abandoned && !state.dialog) await state.finishAbandoned();
+        if (state?.abandoned && !state.dialog) {
+          await raceAbort(state.finishAbandoned(), signal);
+        }
         const whileDialog =
           typeof def.whileDialog === "function"
             ? def.whileDialog(args)
@@ -328,6 +389,7 @@ class Engine implements CommandEngine {
         const dialog = await this.runStep(
           session,
           tabId,
+          name,
           ctx,
           def.reads
             ? (c) =>
@@ -337,6 +399,7 @@ class Engine implements CommandEngine {
                 })
             : def.run,
           stepTimeout(def, args),
+          signal,
         );
         tabId = this.currentTab(session);
         const after = tabId === null ? null : await this.quickInfo(tabId);
@@ -386,6 +449,9 @@ class Engine implements CommandEngine {
           break;
         }
       } catch (error) {
+        if (signal?.aborted) {
+          throw error;
+        }
         failed = true;
         const message = errorMessage(error);
         if (!(error instanceof StepError || error instanceof ParseError)) {
@@ -433,10 +499,15 @@ class Engine implements CommandEngine {
   private async runStep(
     session: Session,
     tabId: number | null,
+    name: string,
     ctx: StepContext,
     run: (ctx: StepContext) => Promise<void>,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<Dialog | null> {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
     let stop = false;
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -458,21 +529,19 @@ class Engine implements CommandEngine {
       // The race below reports its rejection; this keeps an abandoned step's later one from going unhandled
       step.catch(() => {});
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new StepError(
-                `Timed out after ${formatSeconds(timeoutMs)}; the step was abandoned`,
-              ),
+        timer = setTimeout(() => {
+          this.log("step timed out", name, formatSeconds(timeoutMs));
+          reject(
+            new StepError(
+              `Timed out after ${formatSeconds(timeoutMs)}; the step was abandoned`,
             ),
-          timeoutMs,
-        );
+          );
+        }, timeoutMs);
       });
-      const winner = await Promise.race([
-        step,
-        dialogOpened.then((d) => d ?? step),
-        deadline,
-      ]);
+      const winner = await raceAbort(
+        Promise.race([step, dialogOpened.then((d) => d ?? step), deadline]),
+        signal,
+      );
       if (winner) {
         const current = this.currentTab(session);
         const state = current === null ? undefined : this.states.get(current);
@@ -813,10 +882,13 @@ class Engine implements CommandEngine {
   private async quickInfo(tabId: number) {
     const state = this.states.get(tabId);
     if (state && !state.page.isClosed()) {
+      let timer: NodeJS.Timeout | undefined;
       const title = await Promise.race([
         state.page.title().catch(() => ""),
-        new Promise<string>((resolve) => setTimeout(() => resolve(""), 1000)),
-      ]);
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve(""), 1000);
+        }),
+      ]).finally(() => clearTimeout(timer));
       return { tabId, url: state.page.url(), title };
     }
     const tab = this.backend.tabs().find((t) => t.tabId === tabId);
@@ -891,7 +963,39 @@ function shortUrl(url: string, previous: string) {
   return url;
 }
 
-type TabLock = { tabId: number | null; release: (() => void) | null };
+type TabLock = {
+  tabId: number | null;
+  release: (() => void) | null;
+  closed: boolean;
+};
+
+function abortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  return new Error(reason ? String(reason) : "Call aborted");
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 /** How long a step may run: `--timeout` or the command's own time plus headroom, at least the default */
 function stepTimeout(def: CommandDef, args: ParsedArgs): number {

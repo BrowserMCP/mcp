@@ -78,6 +78,11 @@ export type ClientToDaemonMethods = {
 
 /** The daemon asks the thin process to touch files, since the thin process runs where the AI app does (and its paths are the AI app's) */
 export type DaemonToClientMethods = {
+  /** For `upload`: resolves a file path (same rules as `readFile`), checks that it exists and is readable, and returns its absolute path so Chromium can attach it directly with `DOM.setFileInputFiles` without sending the file bytes over WebSockets (a thin process before 2.6 doesn't implement it, and the daemon falls back to `readFile`) */
+  resolveFile: {
+    params: { path: string };
+    result: { path: string };
+  };
   /** For `upload`: reads a file anywhere on the machine. `~` is the home directory, and relative paths resolve against the first of the AI app's MCP roots (`roots/list`, or the working directory when the client has none) */
   readFile: {
     params: { path: string };
@@ -193,6 +198,8 @@ export type SessionInfo = {
 };
 
 export interface SessionIO {
+  /** Resolves a local file path for `upload` and verifies it is readable. Returns `null` when the thin process doesn't support it and the caller should fall back to `readFile` */
+  resolveFile?(path: string): Promise<string | null>;
   readFile(
     path: string,
   ): Promise<{ name: string; mimeType: string; buffer: Buffer }>;
@@ -216,6 +223,7 @@ export interface CommandEngine {
     sessionId: string,
     name: string,
     args: Record<string, unknown> | undefined,
+    options?: { signal?: AbortSignal },
   ): Promise<CallToolResult>;
   /** Whether any call is in flight (a newer thin process waits for none before replacing the daemon) */
   busy(): boolean;

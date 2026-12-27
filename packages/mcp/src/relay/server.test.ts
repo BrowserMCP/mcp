@@ -100,6 +100,7 @@ describe("RelayServer", () => {
       headers: { Origin: "chrome-extension://abc" },
     });
     expect(response.status).toBe(200);
+    expect(response.headers.connection).toBe("close");
     expect(response.headers["access-control-allow-origin"]).toBe(
       "chrome-extension://abc",
     );
@@ -168,6 +169,37 @@ describe("RelayServer", () => {
         .status,
     ).toBe(200);
     expect(opened).toEqual(["cdp", "client", "shutdown"]);
+  });
+
+  it("destroys sockets cleanly when a client disconnects during /shutdown or a rejected upgrade", async () => {
+    let releaseShutdown!: () => void;
+    server = await RelayServer.listen(0, {
+      token: "secret",
+      version: "2.0.0",
+      extensionIds: [CHROME_WEB_STORE_EXTENSION_ID],
+      log: () => {},
+      onExtension: (ws) => ws.close(),
+      onCdp: (ws) => ws.close(),
+      onClient: (ws) => ws.close(),
+      onShutdown: () =>
+        new Promise<void>((resolve) => {
+          releaseShutdown = resolve;
+        }),
+    });
+    const req = http.request({
+      host: "127.0.0.1",
+      port: server.port,
+      path: "/shutdown?token=secret",
+      method: "POST",
+    });
+    req.on("error", () => {});
+    req.end();
+    await new Promise((r) => setTimeout(r, 30));
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 30));
+    releaseShutdown();
+    // Rejected upgrade completes cleanly with 403 and closes
+    expect(await upgrade(server.port, "/client?token=wrong")).toBe(403);
   });
 
   it("fails to listen on a port another program holds", async () => {

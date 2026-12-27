@@ -84,6 +84,8 @@ export class RelayServer {
       safeEqual(url.searchParams.get("token") ?? "", options.token);
 
     this.server.on("request", (request, response) => {
+      // Every HTTP endpoint here is a one-shot probe or shutdown, so close immediately rather than keeping idle sockets open
+      response.setHeader("Connection", "close");
       if (!isAllowedHost(request.headers.host)) {
         response.writeHead(403).end();
         return;
@@ -117,9 +119,25 @@ export class RelayServer {
           return;
         }
         log("Shutdown requested");
+        const onPrematureClose = () => {
+          if (!response.writableEnded && !request.socket.destroyed) {
+            request.socket.destroy();
+          }
+        };
+        response.once("close", onPrematureClose);
         options.onShutdown().then(
-          () => response.writeHead(200).end(),
-          () => response.writeHead(500).end(),
+          () => {
+            response.off("close", onPrematureClose);
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(200).end();
+            }
+          },
+          () => {
+            response.off("close", onPrematureClose);
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(500).end();
+            }
+          },
         );
         return;
       }
@@ -206,6 +224,15 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function rejectUpgrade(socket: Duplex, status: number) {
+  socket.on("error", () => {});
+  const timer = setTimeout(() => socket.destroy(), 2000);
+  timer.unref();
+  socket.once("close", () => clearTimeout(timer));
+  socket.once("end", () => {
+    if (socket.writableFinished) {
+      socket.destroy();
+    }
+  });
   socket.end(
     `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
   );
