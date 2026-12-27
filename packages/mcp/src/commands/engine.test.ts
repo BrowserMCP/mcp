@@ -1002,6 +1002,53 @@ describe("steps that hang", () => {
     expect(await thirdCall).toContain("Misc");
   });
 
+  it("keeps the session lock held when a tail waiter is aborted", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    const firstCall = h.run(
+      s,
+      `eval "() => { window.__events = ['call1-start']; return new Promise((resolve) => setTimeout(() => { window.__events.push('call1-end'); resolve('done'); }, 400)); }"`,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const tail = new AbortController();
+    const tailCall = h.call(s, "get title", { signal: tail.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    tail.abort(new Error("tail aborted"));
+    await expect(tailCall).rejects.toThrow("tail aborted");
+    const thirdCall = h.run(
+      s,
+      `eval "() => { window.__events.push('call3'); return window.__events.join(','); }"`,
+    );
+    await firstCall;
+    expect(await thirdCall).toContain("call1-start,call1-end,call3");
+  });
+
+  it("keeps a shared tab lock held when a tail waiter from another session is aborted", async () => {
+    const s1 = session();
+    await h.run(s1, `goto ${u("/misc")}`);
+    const tabId = await currentTabId(s1);
+    const s2 = session();
+    const s3 = session();
+    await h.run(s2, `tab select ${tabId}`);
+    await h.run(s3, `tab select ${tabId}`);
+    const firstCall = h.run(
+      s1,
+      `eval "() => { window.__tabEvents = ['s1-start']; return new Promise((resolve) => setTimeout(() => { window.__tabEvents.push('s1-end'); resolve('done'); }, 400)); }"`,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const tail = new AbortController();
+    const tailCall = h.call(s2, "get title", { signal: tail.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    tail.abort(new Error("tab tail aborted"));
+    await expect(tailCall).rejects.toThrow("tab tail aborted");
+    const thirdCall = h.run(
+      s3,
+      `eval "() => { window.__tabEvents.push('s3'); return window.__tabEvents.join(','); }"`,
+    );
+    await firstCall;
+    expect(await thirdCall).toContain("s1-start,s1-end,s3");
+  });
+
   it("refuses wait and goto while a dialog is open, and answers it after", async () => {
     const s = session();
     await h.run(s, `goto ${u("/dialogs")}`);

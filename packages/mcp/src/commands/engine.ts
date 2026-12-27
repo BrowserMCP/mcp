@@ -264,12 +264,14 @@ class Engine implements CommandEngine {
     const mine = new Promise<void>((resolve) => (release = resolve));
     const chained = previous.then(() => mine);
     this.locks.set(key, chained);
+    void chained.then(() => {
+      if (this.locks.get(key) === chained) this.locks.delete(key);
+    });
     let released = false;
     const unlock = () => {
       if (released) return;
       released = true;
       release();
-      if (this.locks.get(key) === chained) this.locks.delete(key);
     };
     try {
       await raceAbort(previous, signal);
@@ -401,8 +403,14 @@ class Engine implements CommandEngine {
           stepTimeout(def, args),
           signal,
         );
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
         tabId = this.currentTab(session);
         const after = tabId === null ? null : await this.quickInfo(tabId);
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
         if (
           !def.navigates &&
           before &&
@@ -422,10 +430,14 @@ class Engine implements CommandEngine {
           await this.waitForOpenedTabs(
             afterState,
             unreportedBefore.get(afterState) ?? 0,
+            signal,
           );
         }
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
         for (const opened of session.openedTabs.splice(0)) {
-          notes.push(await this.openedNote(opened.tabId, opened.url));
+          notes.push(await this.openedNote(opened.tabId, opened.url, signal));
         }
         state ??= afterState;
         if (afterState && afterState.page === state?.page) {
@@ -464,6 +476,9 @@ class Engine implements CommandEngine {
       }
     }
 
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
     const end = await this.pageInfo(session);
     if (
       end &&
@@ -924,16 +939,26 @@ class Engine implements CommandEngine {
   /**
    * After a step whose page opened windows, waits (a while at most) for the extension's `tabOpened` reports, which come a moment later (it may first move a popup into a normal window and group the tab), so the step's line names the tabs it opened. A window the extension doesn't report (a URL agents may not use) only costs the wait
    */
-  private async waitForOpenedTabs(state: TabState, unreportedBefore: number) {
+  private async waitForOpenedTabs(
+    state: TabState,
+    unreportedBefore: number,
+    signal?: AbortSignal,
+  ) {
     const deadline = Date.now() + openedTabWait.ms;
     while (state.unreportedOpens > unreportedBefore && Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
       await sleep(25);
     }
   }
 
   /** `opened tab 4 "Checkout"`, waiting briefly for the new tab's title */
-  private async openedNote(tabId: number, url: string) {
+  private async openedNote(tabId: number, url: string, signal?: AbortSignal) {
     for (let i = 0; i < 10; i++) {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
       const tab = this.backend.tabs().find((t) => t.tabId === tabId);
       if (tab?.title)
         return `opened tab ${tabId} ${JSON.stringify(truncate(tab.title, 80))}`;

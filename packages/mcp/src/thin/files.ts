@@ -48,6 +48,9 @@ export function createFileAccess(
           `EISDIR: illegal operation on a directory, read '${absolute}'`,
         );
       }
+      if (!info.isFile()) {
+        throw new Error(`Not a regular file: '${absolute}'`);
+      }
       await access(absolute, constants.R_OK);
       return { path: absolute };
     },

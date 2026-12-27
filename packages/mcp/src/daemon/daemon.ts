@@ -129,15 +129,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const onClient = (ws: WebSocket) => {
     ws.on("error", (error) => log("Client socket error:", error));
     let terminateTimer: NodeJS.Timeout | undefined;
-    const timeout = setTimeout(() => {
-      ws.close(1008, "Expected hello");
+    const closeSoon = (code: number, reason: string) => {
+      ws.close(code, reason);
+      clearTimeout(terminateTimer);
       terminateTimer = setTimeout(() => {
         if (ws.readyState !== WebSocket.CLOSED) {
           ws.terminate();
         }
       }, 1000);
       terminateTimer.unref?.();
-    }, 10_000);
+    };
+    const timeout = setTimeout(() => closeSoon(1008, "Expected hello"), 10_000);
     timeout.unref?.();
     ws.once("close", () => {
       clearTimeout(timeout);
@@ -149,15 +151,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       try {
         hello = JSON.parse(data.toString());
       } catch {
-        ws.close(1008, "Expected hello");
+        closeSoon(1008, "Expected hello");
         return;
       }
       if (hello.type !== "hello" || typeof hello.protocol !== "number") {
-        ws.close(1008, "Expected hello");
+        closeSoon(1008, "Expected hello");
         return;
       }
       if (hello.protocol > CLIENT_PROTOCOL_VERSION) {
-        ws.close(4001, "update-server");
+        closeSoon(4001, "update-server");
         return;
       }
       // Only IDs of the right shape, from a client that holds the token (`extensionIdsFromEnv` filters them)
@@ -193,26 +195,43 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
             const controller = new AbortController();
             activeCalls.add(controller);
             let timer: NodeJS.Timeout | undefined;
+            let cleanupAbort: (() => void) | undefined;
             try {
               const call = engine.callTool(sessionId, name, args, {
                 signal: controller.signal,
               });
               call.catch(() => {});
-              return await Promise.race([
-                call,
-                new Promise<never>((_, reject) => {
-                  timer = setTimeout(() => {
-                    log(
-                      `Session ${sessionId}: tools/call (${name}) timed out after ${seconds(timeoutMs)}`,
-                    );
-                    const error = new Error(message);
-                    controller.abort(error);
-                    reject(error);
-                  }, timeoutMs);
-                }),
-              ]);
+              const aborted = new Promise<never>((_, reject) => {
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  const reason = controller.signal.reason;
+                  reject(
+                    reason instanceof Error
+                      ? reason
+                      : new Error(reason ? String(reason) : "Call aborted"),
+                  );
+                };
+                if (controller.signal.aborted) {
+                  onAbort();
+                  return;
+                }
+                controller.signal.addEventListener("abort", onAbort, {
+                  once: true,
+                });
+                cleanupAbort = () =>
+                  controller.signal.removeEventListener("abort", onAbort);
+                timer = setTimeout(() => {
+                  log(
+                    `Session ${sessionId}: tools/call (${name}) timed out after ${seconds(timeoutMs)}`,
+                  );
+                  controller.abort(new Error(message));
+                }, timeoutMs);
+                timer.unref?.();
+              });
+              return await Promise.race([call, aborted]);
             } finally {
               clearTimeout(timer);
+              cleanupAbort?.();
               activeCalls.delete(controller);
             }
           },

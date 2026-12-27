@@ -225,5 +225,10 @@ describe("createFileAccess", () => {
     await expect(files.resolveFile({ path: "subdir" })).rejects.toThrow(
       /EISDIR/,
     );
+    if (process.platform !== "win32") {
+      await expect(files.resolveFile({ path: "/dev/null" })).rejects.toThrow(
+        /Not a regular file/,
+      );
+    }
   });
 });

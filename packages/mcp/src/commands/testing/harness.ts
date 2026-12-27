@@ -30,6 +30,9 @@ export function rootedIO(root: string): SessionIO {
           `EISDIR: illegal operation on a directory, read '${full}'`,
         );
       }
+      if (!info.isFile()) {
+        throw new Error(`Not a regular file: '${full}'`);
+      }
       accessSync(full, constants.R_OK);
       return full;
     },

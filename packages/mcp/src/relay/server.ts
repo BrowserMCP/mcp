@@ -224,6 +224,9 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function rejectUpgrade(socket: Duplex, status: number) {
+  if (socket.destroyed) {
+    return;
+  }
   socket.on("error", () => {});
   const timer = setTimeout(() => socket.destroy(), 2000);
   timer.unref();
