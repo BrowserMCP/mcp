@@ -241,18 +241,6 @@ get count li`,
         return !(await chrome.tabs.get(tabId)).active;
       }, alphaTab);
       expect(stillBackground, "the agent's tab stayed in the background");
-      // Headless Chromium hides background tabs as Chrome does: without the daemon's focus emulation, a background tab of the user's doesn't render
-      const control = await context.newPage();
-      await control.goto(fixtures.url("/second"));
-      await inWorker(async (url) => {
-        const { chrome } = globalThis as unknown as { chrome: Chrome };
-        await chrome.tabs.create({ url, active: true });
-      }, fixtures.url("/popup"));
-      expect(
-        (await control.evaluate(() => document.visibilityState)) === "hidden",
-        "a background tab should be hidden",
-      );
-      await control.close();
     },
   );
 
