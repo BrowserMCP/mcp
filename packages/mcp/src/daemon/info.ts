@@ -27,18 +27,27 @@ export function writeDaemonInfo(file: string, info: DaemonInfo) {
   renameSync(temp, file);
 }
 
-/** Removes `daemon.json` if it still names this process (a newer daemon may have replaced it) */
-export function removeDaemonInfo(file: string, pid = process.pid) {
-  if (readDaemonInfo(file)?.pid === pid) {
+/** Removes `daemon.json` if it still names the daemon with this token (another daemon may have replaced it) */
+export function removeDaemonInfo(file: string, token: string) {
+  if (readDaemonInfo(file)?.token === token) {
     rmSync(file, { force: true });
   }
 }
 
-/** `GET /browsermcp/status`, or null when nothing (or not a Browser MCP daemon) answers */
+/** `GET /browsermcp/status`, or null when nothing (or not a Browser MCP daemon) answers in time */
 export async function fetchStatus(
   port: number,
   timeoutMs = 1000,
 ): Promise<RelayStatus | null> {
+  const status = await probeStatus(port, timeoutMs);
+  return status === "timeout" ? null : status;
+}
+
+/** `fetchStatus()` that tells a port that didn't answer in time (`timeout`: maybe a daemon on a busy machine) from one without a daemon (null) */
+export async function probeStatus(
+  port: number,
+  timeoutMs: number,
+): Promise<RelayStatus | "timeout" | null> {
   try {
     const response = await fetch(
       `http://${RELAY_HOST}:${port}${RelayPaths.status}`,
@@ -49,7 +58,7 @@ export async function fetchStatus(
     }
     const status = (await response.json()) as RelayStatus;
     return status.product === RELAY_PRODUCT ? status : null;
-  } catch {
-    return null;
+  } catch (error) {
+    return (error as Error).name === "TimeoutError" ? "timeout" : null;
   }
 }

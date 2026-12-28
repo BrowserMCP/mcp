@@ -1,3 +1,4 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import {
   mkdtempSync,
   readdirSync,
@@ -9,10 +10,22 @@ import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  inject,
+  it,
+  vi,
+} from "vitest";
 import WebSocket from "ws";
 
-import { RELAY_PORTS } from "@browsermcp/protocol";
+import {
+  CHROME_WEB_STORE_EXTENSION_ID,
+  NO_EXTENSION_MESSAGE,
+  RELAY_PORTS,
+} from "@browsermcp/protocol";
 
 import { CLIENT_PROTOCOL_VERSION, type ClientHello } from "@/contracts";
 import {
@@ -27,11 +40,13 @@ import {
   devExtensionIdsPath,
   identityPath,
 } from "@/daemon/paths";
+import { otherDaemonMessage } from "@/relay/messages";
 import { createStubEngine } from "@/testing/stub-engine";
 
 let home: string;
 const daemons: Daemon[] = [];
 const servers: net.Server[] = [];
+const children: ChildProcess[] = [];
 
 beforeEach(() => {
   home = mkdtempSync(path.join(tmpdir(), "browsermcp-home-"));
@@ -40,6 +55,14 @@ beforeEach(() => {
 afterEach(async () => {
   for (const daemon of daemons.splice(0)) {
     await daemon.stop("test over");
+  }
+  for (const child of children.splice(0)) {
+    const exited =
+      child.exitCode !== null || child.signalCode !== null
+        ? undefined
+        : new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGKILL");
+    await exited;
   }
   for (const server of servers.splice(0)) {
     server.close();
@@ -263,6 +286,141 @@ describe("startDaemon", () => {
     expect(engine.sessions.size).toBe(0);
     expect(await fetchStatus(port)).toBeNull();
     expect(readDaemonInfo(daemonInfoPath(home, port))).toBeNull();
+  });
+});
+
+describe("two daemons at once", () => {
+  /** A daemon in a process of its own, which `SIGSTOP` keeps from answering as a machine under load does */
+  async function startProcess(ports: number[]) {
+    const child = spawn(
+      process.execPath,
+      [inject("stubDaemon"), `--test-ports=${ports.join(",")}`],
+      { stdio: "ignore", env: { ...process.env, BROWSER_MCP_HOME: home } },
+    );
+    children.push(child);
+    await vi.waitUntil(() => readDaemonInfo(daemonInfoPath(home)), 10_000);
+    return child;
+  }
+
+  async function connectExtension(port: number) {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/extension`, {
+      origin: `chrome-extension://${CHROME_WEB_STORE_EXTENSION_ID}`,
+    });
+    await new Promise((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
+    return ws;
+  }
+
+  async function callBrowser(ws: WebSocket, commands: string) {
+    const answer = new Promise<string>((resolve) =>
+      ws.once("message", (data) =>
+        resolve(JSON.parse(data.toString()).result.content[0].text),
+      ),
+    );
+    ws.send(
+      JSON.stringify({
+        id: 1,
+        method: "tools/call",
+        params: { name: "browser", arguments: { commands } },
+      }),
+    );
+    return await answer;
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "gives way to a daemon that's too busy to answer at once",
+    async () => {
+      const ports = [await freePort(), await freePort()];
+      const running = await startProcess(ports);
+      const info = readDaemonInfo(daemonInfoPath(home));
+      running.kill("SIGSTOP");
+      setTimeout(() => running.kill("SIGCONT"), 2500);
+      await expect(start({ ports })).rejects.toBeInstanceOf(
+        DaemonAlreadyRunningError,
+      );
+      expect(readDaemonInfo(daemonInfoPath(home))).toEqual(info);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "replaces a daemon that never answers",
+    async () => {
+      const ports = [await freePort(), await freePort()];
+      const hung = await startProcess(ports);
+      hung.kill("SIGSTOP");
+      const daemon = await start({ ports, busyDaemonWaitMs: 1000 });
+      expect(daemon.port).toBe(ports[1]);
+    },
+  );
+
+  it("gives way to a daemon on a later port when an earlier one is free again", async () => {
+    const held = await holdPort();
+    const ports = [held, await freePort()];
+    const running = await start({ ports });
+    expect(running.port).toBe(ports[1]);
+    // Stops listening at once
+    servers.pop()!.close();
+    await expect(start({ ports })).rejects.toBeInstanceOf(
+      DaemonAlreadyRunningError,
+    );
+  });
+
+  it("the one daemon.json doesn't name exits once its calls finish, and lets go of the browser", async () => {
+    const ports = [await freePort(), await freePort()];
+    const old = await start({ ports, supersededCheckMs: 50 });
+    const { token } = readDaemonInfo(daemonInfoPath(home))!;
+    const extension = await connectExtension(old.port);
+    const extensionClosed = new Promise((resolve) =>
+      extension.once("close", resolve),
+    );
+    const session = await openSession(old.port, token);
+    const answer = callBrowser(session, "sleep 1000");
+    // The split: `current` starts without seeing `old`
+    rmSync(daemonInfoPath(home));
+    const current = await start({ ports });
+
+    expect(await answer).toBe("slept");
+    expect(await old.stopped).toBe(
+      `superseded by the daemon on port ${ports[1]}`,
+    );
+    await extensionClosed;
+    // The other one stays, and daemon.json still names it
+    expect(await fetchStatus(current.port)).not.toBeNull();
+    expect(readDaemonInfo(daemonInfoPath(home))?.port).toBe(current.port);
+  });
+
+  it("stays while daemon.json names a daemon that's gone", async () => {
+    const daemon = await start({
+      ports: [await freePort()],
+      supersededCheckMs: 50,
+    });
+    writeDaemonInfo(daemonInfoPath(home), {
+      port: await freePort(),
+      pid: process.pid,
+      version: "2.0.0",
+      token: "gone",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await fetchStatus(daemon.port)).not.toBeNull();
+  });
+
+  it("tells the agent that another daemon may have the browser, until it's gone", async () => {
+    const ports = [await freePort(), await freePort()];
+    const old = await start({ ports });
+    rmSync(daemonInfoPath(home));
+    const current = await start({ ports, reconnectGraceMs: 0 });
+    const { token } = readDaemonInfo(daemonInfoPath(home))!;
+    const session = await openSession(current.port, token);
+    expect(await callBrowser(session, "unavailable")).toBe(
+      otherDaemonMessage(old.port),
+    );
+    await old.stop("test");
+    expect(await callBrowser(session, "unavailable")).toBe(
+      NO_EXTENSION_MESSAGE,
+    );
+    session.close();
   });
 });
 

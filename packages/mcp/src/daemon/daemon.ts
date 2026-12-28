@@ -17,6 +17,7 @@ import { appFromClient } from "@/daemon/app-info";
 import { loadIdentity } from "@/daemon/identity";
 import {
   fetchStatus,
+  probeStatus,
   readDaemonInfo,
   removeDaemonInfo,
   writeDaemonInfo,
@@ -55,6 +56,12 @@ export type DaemonOptions = {
   /** Exits this long after the last session leaves (10 minutes) */
   idleExitMs?: number;
   extensionIds?: readonly string[];
+  /** How often it checks whether `daemon.json` names another daemon, which replaces this one (30 s) */
+  supersededCheckMs?: number;
+  /** How long starting waits for the daemon `daemon.json` names to answer, while its process runs (`BUSY_DAEMON_WAIT_MS`) */
+  busyDaemonWaitMs?: number;
+  /** `RelayBackendOptions.reconnectGraceMs` */
+  reconnectGraceMs?: number;
   /** How long one `tools/call` may run (`TOOL_CALL_TIMEOUT_MS`) */
   toolCallTimeoutMs?: number;
 };
@@ -77,9 +84,13 @@ export type Daemon = {
 
 const IDLE_EXIT_MS = 10 * 60 * 1000;
 const SHUTDOWN_BUSY_WAIT_MS = 60_000;
+const SUPERSEDED_CHECK_MS = 30_000;
+/** Less than the 15 s a thin process waits for the daemon it starts */
+const BUSY_DAEMON_WAIT_MS = 10_000;
+const PROBE_TIMEOUT_MS = 500;
 
 /**
- * The daemon: binds the first free port of 9010–9012 (skipping ports other programs hold, never killing them), writes `daemon.json`, serves the relay, and runs one session per thin process over `/client`. Exits 10 minutes after the last session leaves, or when a newer thin process asks (`POST /shutdown`)
+ * The daemon: binds the first free port of 9010–9012 (skipping ports other programs hold, never killing them), writes `daemon.json`, serves the relay, and runs one session per thin process over `/client`. Exits 10 minutes after the last session leaves, when a newer thin process asks (`POST /shutdown`), or when `daemon.json` names another running daemon
  */
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const { home, log } = options;
@@ -106,9 +117,12 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     daemonVersion: options.version,
     identity,
     log,
+    reconnectGraceMs: options.reconnectGraceMs,
+    findOtherDaemon: () => findOtherDaemon(options, relay.port),
   });
   const engine = options.createEngine({ backend, log });
   let idleTimer: NodeJS.Timeout | undefined;
+  let supersededTimer: NodeJS.Timeout | undefined;
   let stopping: Promise<void> | null = null;
   let resolveStopped: (reason: string) => void = () => {};
   const stopped = new Promise<string>((resolve) => (resolveStopped = resolve));
@@ -121,6 +135,33 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       }
     }, options.idleExitMs ?? IDLE_EXIT_MS);
     idleTimer.unref?.();
+  };
+
+  // Two daemons can still end up running at once (one hung while the other started). Thin processes connect to the one in daemon.json and the extension to the first port that answers, so the other one exits, sessions or not: its thin processes and its browser then connect to the one that stays
+  const checkSuperseded = async () => {
+    const info = readDaemonInfo(infoFile);
+    if (
+      info &&
+      info.token !== token &&
+      !engine.busy() &&
+      (await isOurDaemon(info.port, infoFile, 0)) &&
+      // A call may have started meanwhile: the next check looks again
+      !engine.busy()
+    ) {
+      await stop(`superseded by the daemon on port ${info.port}`);
+    }
+  };
+  const scheduleSupersededCheck = () => {
+    supersededTimer = setTimeout(() => {
+      void checkSuperseded()
+        .catch((error) => log("Checking for another daemon:", error))
+        .finally(() => {
+          if (!stopping) {
+            scheduleSupersededCheck();
+          }
+        });
+    }, options.supersededCheckMs ?? SUPERSEDED_CHECK_MS);
+    supersededTimer.unref?.();
   };
 
   const onClient = (ws: WebSocket) => {
@@ -250,12 +291,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   });
   log(`Daemon ${options.version} listening on ${RELAY_HOST}:${port}`);
   startIdleTimer();
+  scheduleSupersededCheck();
 
   async function stop(reason: string) {
     stopping ??= (async () => {
       log(`Stopping: ${reason}`);
       clearTimeout(idleTimer);
-      removeDaemonInfo(infoFile);
+      clearTimeout(supersededTimer);
+      removeDaemonInfo(infoFile, token);
       for (const ws of sessions.values()) {
         ws.close(4003, "The daemon is exiting");
       }
@@ -276,9 +319,21 @@ async function listenOnFirstFreePort(
   infoFile: string,
   serverOptions: Parameters<typeof RelayServer.listen>[1],
 ): Promise<RelayServer> {
-  const ports = options.port ? [options.port] : (options.ports ?? RELAY_PORTS);
+  const ports = portsOf(options);
+  const busyWaitMs = options.busyDaemonWaitMs ?? BUSY_DAEMON_WAIT_MS;
+  // First the daemon in daemon.json, whatever its port: an earlier port may have come free since it started
+  const running = readDaemonInfo(infoFile);
+  if (running && (await isOurDaemon(running.port, infoFile, busyWaitMs))) {
+    throw new DaemonAlreadyRunningError(running.port);
+  }
   for (const port of ports) {
-    if (await isOurDaemon(port, infoFile)) {
+    // Another daemon may have started since
+    const started = readDaemonInfo(infoFile);
+    if (
+      started?.port === port &&
+      started.token !== running?.token &&
+      (await isOurDaemon(port, infoFile, busyWaitMs))
+    ) {
       throw new DaemonAlreadyRunningError(port);
     }
     if (await isPortAnswering(port)) {
@@ -292,7 +347,7 @@ async function listenOnFirstFreePort(
         throw error;
       }
       // Lost a race to another daemon starting at the same moment (which writes daemon.json before it answers anything), or another program
-      if (await isOurDaemon(port, infoFile)) {
+      if (await isOurDaemon(port, infoFile, busyWaitMs)) {
         throw new DaemonAlreadyRunningError(port);
       }
       options.log(`Port ${port} is held by another program; skipping it`);
@@ -303,35 +358,81 @@ async function listenOnFirstFreePort(
   );
 }
 
-/**
- * Whether one of our daemons serves the port: our `daemon.json` (for this port setting) names the port and the pid that `/browsermcp/status` reports, and the token in it opens `/client`. Any program can answer `/status` as `browsermcp`; one that isn't ours is skipped like any other program on the port
- */
-async function isOurDaemon(port: number, infoFile: string): Promise<boolean> {
-  const status = await fetchStatus(port, 500);
-  if (!status) {
-    return false;
-  }
-  const info = readDaemonInfo(infoFile);
-  if (!info || info.port !== port || info.pid !== status.pid) {
-    return false;
-  }
-  return await opensClient(port, info.token);
+function portsOf(options: DaemonOptions): readonly number[] {
+  return options.port ? [options.port] : (options.ports ?? RELAY_PORTS);
 }
 
-/** Whether `/client?token=` accepts the token (closing at once: without a hello, no session starts) */
-function opensClient(port: number, token: string): Promise<boolean> {
+/** The port of another daemon the extension may be connected to instead of the one on `ownPort`, or null */
+async function findOtherDaemon(
+  options: DaemonOptions,
+  ownPort: number,
+): Promise<number | null> {
+  const others = portsOf(options).filter((port) => port !== ownPort);
+  const statuses = await Promise.all(
+    others.map((port) => fetchStatus(port, PROBE_TIMEOUT_MS)),
+  );
+  return others.find((_, index) => statuses[index]) ?? null;
+}
+
+/**
+ * Whether one of our daemons serves the port: our `daemon.json` (for this port setting) names the port and the pid that `/browsermcp/status` reports, and the token in it opens `/client`. Any program can answer `/status` as `browsermcp`; one that isn't ours is skipped like any other program on the port.
+ *
+ * On a busy machine our daemon may take seconds to answer. Taking it for another program would start a second daemon, so while the process in `daemon.json` runs and the port is slow rather than closed, asks again for up to `busyWaitMs`
+ */
+async function isOurDaemon(
+  port: number,
+  infoFile: string,
+  busyWaitMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + busyWaitMs;
+  for (;;) {
+    const status = await probeStatus(port, PROBE_TIMEOUT_MS);
+    const info = readDaemonInfo(infoFile);
+    if (!status || info?.port !== port) {
+      return false;
+    }
+    if (status !== "timeout") {
+      if (info.pid !== status.pid) {
+        return false;
+      }
+      const opens = await opensClient(port, info.token);
+      if (opens !== "timeout") {
+        return opens;
+      }
+    }
+    if (Date.now() >= deadline || !isRunning(info.pid)) {
+      return false;
+    }
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Another user's process
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Whether `/client?token=` accepts the token (closing at once: without a hello, no session starts), or `timeout` */
+function opensClient(
+  port: number,
+  token: string,
+): Promise<boolean | "timeout"> {
   return new Promise((resolve) => {
     const ws = new WebSocket(
       `ws://${RELAY_HOST}:${port}${RelayPaths.client}?token=${encodeURIComponent(token)}`,
     );
-    const done = (accepted: boolean) => {
+    const done = (accepted: boolean | "timeout") => {
       clearTimeout(timeout);
       ws.removeAllListeners();
       ws.on("error", () => {});
       ws.terminate();
       resolve(accepted);
     };
-    const timeout = setTimeout(() => done(false), 1000);
+    const timeout = setTimeout(() => done("timeout"), 1000);
     ws.once("open", () => done(true));
     ws.once("unexpected-response", () => done(false));
     ws.once("error", () => done(false));

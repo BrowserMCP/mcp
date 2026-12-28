@@ -71,6 +71,7 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
             break;
           }
           case "unavailable":
+            await backend.whenReady?.();
             text = backend.unavailableReason() ?? "available";
             break;
           case "tabs":

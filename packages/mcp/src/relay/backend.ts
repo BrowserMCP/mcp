@@ -29,6 +29,7 @@ import {
   browserDisconnectedMessage,
   noSuchBrowserMessage,
   noSuchTabMessage,
+  otherDaemonMessage,
   PAUSED_MESSAGE,
   TAB_DETACHED_MESSAGE,
   tooManyBrowsersReason,
@@ -48,6 +49,8 @@ export type RelayBackendOptions = Omit<
   pageTimeoutMs?: number;
   /** How long after the daemon starts, or a browser disconnects, `whenReady()` waits for it to (re)connect. The extension retries every 1–5 s */
   reconnectGraceMs?: number;
+  /** The port of another daemon the browser may be connected to instead, asked by `whenReady()` when none is connected here */
+  findOtherDaemon?: () => Promise<number | null>;
   reattachDelayMs?: number;
   /** How long `findTab()` and `page()` wait for a browser to report a tab it doesn't list yet (1 s) */
   unknownTabWaitMs?: number;
@@ -89,6 +92,8 @@ export class RelayBackend implements BrowserBackend {
   /** The last extension `/extension` refused by Origin, until one connects: `unavailableReason()` names it, since the extension only retries */
   private rejectedExtension: { id: string | undefined; at: number } | null =
     null;
+  /** Another daemon's port, as of the last `whenReady()`, for `unavailableReason()` */
+  private otherDaemonPort: number | null = null;
   private cdpUrl: string | null = null;
   /** When the daemon started: a browser is expected soon after */
   private readonly startedAt = Date.now();
@@ -492,7 +497,9 @@ export class RelayBackend implements BrowserBackend {
       if (this.lastProblem === "update-server") {
         return UPDATE_SERVER_MESSAGE;
       }
-      return NO_EXTENSION_MESSAGE;
+      return this.otherDaemonPort === null
+        ? NO_EXTENSION_MESSAGE
+        : otherDaemonMessage(this.otherDaemonPort);
     }
     if (
       connected.every((slot) => slot.connection!.state.pairing === "pending")
@@ -533,6 +540,9 @@ export class RelayBackend implements BrowserBackend {
     while (!ready()) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+    this.otherDaemonPort = this.connected
+      ? null
+      : ((await this.options.findOtherDaemon?.()) ?? null);
   }
 
   /** The connected browsers' tabs, with their public IDs */
