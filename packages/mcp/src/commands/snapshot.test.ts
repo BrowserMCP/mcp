@@ -1,3 +1,4 @@
+import type { Page } from "playwright-core";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -5,6 +6,7 @@ import {
   find,
   interactiveOnly,
   render,
+  takeSnapshot,
 } from "@/commands/snapshot";
 
 const tree: AriaNode[] = [
@@ -47,6 +49,22 @@ const tree: AriaNode[] = [
     ],
   },
 ];
+
+describe("takeSnapshot", () => {
+  it("normalizes string children from Playwright AI snapshots", async () => {
+    const page = {
+      ariaSnapshotJSON: async () => [
+        { role: "generic", ref: "e1", children: ["Delete"] },
+      ],
+    } as unknown as Page;
+
+    const nodes = await takeSnapshot(page);
+
+    expect(render(nodes)).toBe(`- generic [ref=e1]:
+  - text: Delete`);
+    expect(render(interactiveOnly(nodes))).toBe("");
+  });
+});
 
 describe("render", () => {
   it("renders Playwright's line format", () => {
