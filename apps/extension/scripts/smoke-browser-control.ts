@@ -207,6 +207,11 @@ get text body --max 1500`,
   await section(
     "agents' tabs: a background tab in the app's named, colored group, and the badge",
     async () => {
+      // A web page in front of the agents' tabs, as a user has. With only the first about:blank there, headless Chromium on Linux never finishes a background tab's screenshot
+      await inWorker(async (url) => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        await chrome.tabs.create({ url, active: true });
+      }, fixtures.url("/popup"));
       const info = await inWorker(async (tabId) => {
         const { chrome } = globalThis as unknown as { chrome: Chrome };
         const tab = await chrome.tabs.get(tabId);
