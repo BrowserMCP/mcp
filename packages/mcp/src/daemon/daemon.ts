@@ -85,9 +85,13 @@ export type Daemon = {
 const IDLE_EXIT_MS = 10 * 60 * 1000;
 const SHUTDOWN_BUSY_WAIT_MS = 60_000;
 const SUPERSEDED_CHECK_MS = 30_000;
-/** Less than the 15 s a thin process waits for the daemon it starts */
-const BUSY_DAEMON_WAIT_MS = 10_000;
+/** Well under `DAEMON_START_TIMEOUT_MS`, how long a thin process waits for the daemon it starts */
+export const BUSY_DAEMON_WAIT_MS = 10_000;
+/** How long a port that's slow to answer may belong to a daemon that's starting and hasn't written daemon.json yet */
+const STARTING_DAEMON_WAIT_MS = 2000;
 const PROBE_TIMEOUT_MS = 500;
+/** Once a port turned out slow: longer, or a daemon that takes a second for every answer would never be recognized */
+const SLOW_PROBE_TIMEOUT_MS = 2000;
 
 /**
  * The daemon: binds the first free port of 9010–9012 (skipping ports other programs hold, never killing them), writes `daemon.json`, serves the relay, and runs one session per thin process over `/client`. Exits 10 minutes after the last session leaves, when a newer thin process asks (`POST /shutdown`), or when `daemon.json` names another running daemon
@@ -222,6 +226,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       log(
         `Session ${sessionId} opened: ${app.name} (${hello.client.name} ${hello.client.version ?? ""}, thin ${hello.version}, pid ${hello.pid})`,
       );
+      if (hello.reconnect) {
+        backend.expectBrowser();
+      }
       sessions.set(sessionId, ws);
       clearTimeout(idleTimer);
       engine.openSession({
@@ -320,23 +327,20 @@ async function listenOnFirstFreePort(
   serverOptions: Parameters<typeof RelayServer.listen>[1],
 ): Promise<RelayServer> {
   const ports = portsOf(options);
-  const busyWaitMs = options.busyDaemonWaitMs ?? BUSY_DAEMON_WAIT_MS;
+  // One deadline for all the checks, so a hung daemon doesn't hold up the start twice
+  const deadline =
+    Date.now() + (options.busyDaemonWaitMs ?? BUSY_DAEMON_WAIT_MS);
   // First the daemon in daemon.json, whatever its port: an earlier port may have come free since it started
   const running = readDaemonInfo(infoFile);
-  if (running && (await isOurDaemon(running.port, infoFile, busyWaitMs))) {
+  if (running && (await isOurDaemon(running.port, infoFile, deadline))) {
     throw new DaemonAlreadyRunningError(running.port);
   }
   for (const port of ports) {
-    // Another daemon may have started since
-    const started = readDaemonInfo(infoFile);
-    if (
-      started?.port === port &&
-      started.token !== running?.token &&
-      (await isOurDaemon(port, infoFile, busyWaitMs))
-    ) {
-      throw new DaemonAlreadyRunningError(port);
-    }
     if (await isPortAnswering(port)) {
+      // Another daemon may have started since
+      if (await isOurDaemon(port, infoFile, deadline)) {
+        throw new DaemonAlreadyRunningError(port);
+      }
       options.log(`Port ${port} is held by another program; skipping it`);
       continue;
     }
@@ -347,7 +351,7 @@ async function listenOnFirstFreePort(
         throw error;
       }
       // Lost a race to another daemon starting at the same moment (which writes daemon.json before it answers anything), or another program
-      if (await isOurDaemon(port, infoFile, busyWaitMs)) {
+      if (await isOurDaemon(port, infoFile, deadline)) {
         throw new DaemonAlreadyRunningError(port);
       }
       options.log(`Port ${port} is held by another program; skipping it`);
@@ -377,30 +381,35 @@ async function findOtherDaemon(
 /**
  * Whether one of our daemons serves the port: our `daemon.json` (for this port setting) names the port and the pid that `/browsermcp/status` reports, and the token in it opens `/client`. Any program can answer `/status` as `browsermcp`; one that isn't ours is skipped like any other program on the port.
  *
- * On a busy machine our daemon may take seconds to answer. Taking it for another program would start a second daemon, so while the process in `daemon.json` runs and the port is slow rather than closed, asks again for up to `busyWaitMs`
+ * On a busy machine our daemon may take seconds to answer. Taking it for another program would start a second daemon, so while the process in `daemon.json` runs and the port is slow rather than closed, asks again until `deadline`. A slow port `daemon.json` doesn't name may be a daemon that's starting (it writes `daemon.json` before it answers), so it gets `STARTING_DAEMON_WAIT_MS`
  */
 async function isOurDaemon(
   port: number,
   infoFile: string,
-  busyWaitMs: number,
+  deadline: number,
 ): Promise<boolean> {
-  const deadline = Date.now() + busyWaitMs;
-  for (;;) {
-    const status = await probeStatus(port, PROBE_TIMEOUT_MS);
+  const startingDeadline = Date.now() + STARTING_DAEMON_WAIT_MS;
+  for (let timeoutMs = PROBE_TIMEOUT_MS; ; timeoutMs = SLOW_PROBE_TIMEOUT_MS) {
+    const status = await probeStatus(port, timeoutMs);
     const info = readDaemonInfo(infoFile);
-    if (!status || info?.port !== port) {
+    if (!status) {
       return false;
     }
     if (status !== "timeout") {
-      if (info.pid !== status.pid) {
+      if (info?.port !== port || info.pid !== status.pid) {
         return false;
       }
-      const opens = await opensClient(port, info.token);
+      const opens = await opensClient(
+        port,
+        info.token,
+        Math.max(timeoutMs, 1000),
+      );
       if (opens !== "timeout") {
         return opens;
       }
     }
-    if (Date.now() >= deadline || !isRunning(info.pid)) {
+    const named = info?.port === port && isRunning(info.pid);
+    if (Date.now() >= (named ? deadline : startingDeadline)) {
       return false;
     }
   }
@@ -420,6 +429,7 @@ function isRunning(pid: number): boolean {
 function opensClient(
   port: number,
   token: string,
+  timeoutMs: number,
 ): Promise<boolean | "timeout"> {
   return new Promise((resolve) => {
     const ws = new WebSocket(
@@ -432,7 +442,7 @@ function opensClient(
       ws.terminate();
       resolve(accepted);
     };
-    const timeout = setTimeout(() => done("timeout"), 1000);
+    const timeout = setTimeout(() => done("timeout"), timeoutMs);
     ws.once("open", () => done(true));
     ws.once("unexpected-response", () => done(false));
     ws.once("error", () => done(false));

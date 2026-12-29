@@ -47,7 +47,7 @@ export type RelayBackendOptions = Omit<
   log: Logger;
   /** How long `page()` waits for Playwright to see a claimed tab */
   pageTimeoutMs?: number;
-  /** How long after the daemon starts, or a browser disconnects, `whenReady()` waits for it to (re)connect. The extension retries every 1–5 s */
+  /** How long after the daemon starts, a browser disconnects or another daemon exits, `whenReady()` waits for it to (re)connect. The extension retries every 1–5 s */
   reconnectGraceMs?: number;
   /** The port of another daemon the browser may be connected to instead, asked by `whenReady()` when none is connected here */
   findOtherDaemon?: () => Promise<number | null>;
@@ -97,6 +97,8 @@ export class RelayBackend implements BrowserBackend {
   private cdpUrl: string | null = null;
   /** When the daemon started: a browser is expected soon after */
   private readonly startedAt = Date.now();
+  /** When `expectBrowser()` was last called */
+  private expectedAt = 0;
   private closing = false;
   private readonly listeners = {
     state: new Set(),
@@ -511,6 +513,11 @@ export class RelayBackend implements BrowserBackend {
     return null;
   }
 
+  /** Another daemon exited, so its browser is expected here within seconds: `whenReady()` waits for it */
+  expectBrowser() {
+    this.expectedAt = Date.now();
+  }
+
   async whenReady(tabId?: number | null): Promise<void> {
     const grace = this.options.reconnectGraceMs ?? 10_000;
     // After connecting, the extension sends its state as soon as it checked the daemon's key
@@ -533,16 +540,26 @@ export class RelayBackend implements BrowserBackend {
       }
       const expectedSince = Math.max(
         this.startedAt,
+        this.expectedAt,
         ...this.slots.map((other) => other.disconnectedAt),
       );
       return now >= expectedSince + grace;
     };
-    while (!ready()) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    const waitUntilReady = async () => {
+      while (!ready()) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    await waitUntilReady();
+    const before = this.otherDaemonPort;
     this.otherDaemonPort = this.connected
       ? null
       : ((await this.options.findOtherDaemon?.()) ?? null);
+    if (before !== null && this.otherDaemonPort === null && !this.connected) {
+      // It's gone since the last call
+      this.expectBrowser();
+      await waitUntilReady();
+    }
   }
 
   /** The connected browsers' tabs, with their public IDs */

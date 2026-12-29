@@ -19,7 +19,7 @@ import {
   it,
   vi,
 } from "vitest";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 
 import {
   CHROME_WEB_STORE_EXTENSION_ID,
@@ -29,6 +29,7 @@ import {
 
 import { CLIENT_PROTOCOL_VERSION, type ClientHello } from "@/contracts";
 import {
+  BUSY_DAEMON_WAIT_MS,
   type Daemon,
   DaemonAlreadyRunningError,
   startDaemon,
@@ -42,6 +43,7 @@ import {
 } from "@/daemon/paths";
 import { otherDaemonMessage } from "@/relay/messages";
 import { createStubEngine } from "@/testing/stub-engine";
+import { DAEMON_START_TIMEOUT_MS } from "@/thin/daemon-client";
 
 let home: string;
 const daemons: Daemon[] = [];
@@ -107,6 +109,7 @@ function openSession(
   token: string,
   client = "claude-code",
   extensionIds?: string[],
+  reconnect?: boolean,
 ) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/client?token=${token}`);
   return new Promise<WebSocket>((resolve, reject) => {
@@ -120,6 +123,7 @@ function openSession(
         capabilities: [],
         pid: process.pid,
         extensionIds,
+        reconnect,
       };
       ws.send(JSON.stringify(hello));
     });
@@ -354,6 +358,64 @@ describe("two daemons at once", () => {
       expect(daemon.port).toBe(ports[1]);
     },
   );
+
+  it("gives way to a daemon that has bound its port but not written daemon.json yet", async () => {
+    // Another daemon starting on a busy machine: it listens, then takes a second to write daemon.json and answer
+    const starting = http.createServer((_, response) => {
+      setTimeout(() => {
+        writeDaemonInfo(daemonInfoPath(home), {
+          port,
+          pid: process.pid,
+          version: "2.0.0",
+          token: "starting",
+        });
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            product: "browsermcp",
+            version: "2.0.0",
+            pid: process.pid,
+          }),
+        );
+      }, 1000);
+    });
+    const wss = new WebSocketServer({ server: starting });
+    await new Promise<void>((resolve) =>
+      starting.listen(0, "127.0.0.1", resolve),
+    );
+    servers.push(starting);
+    const { port } = starting.address() as net.AddressInfo;
+    await expect(
+      start({ ports: [port, await freePort()] }),
+    ).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
+    wss.close();
+  });
+
+  it("leaves a thin process time to start a daemon after waiting for a hung one", () => {
+    expect(DAEMON_START_TIMEOUT_MS).toBeGreaterThanOrEqual(
+      BUSY_DAEMON_WAIT_MS + 15_000,
+    );
+  });
+
+  it("waits for the browser when a session moves here from another daemon", async () => {
+    const port = await freePort();
+    await start({ port, reconnectGraceMs: 1000 });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+    // The daemon has run for longer than it waits for a browser after starting
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const timeCall = async (session: WebSocket) => {
+      const started = Date.now();
+      await callBrowser(session, "unavailable");
+      session.close();
+      return Date.now() - started;
+    };
+    expect(await timeCall(await openSession(port, token))).toBeLessThan(500);
+    expect(
+      await timeCall(
+        await openSession(port, token, "claude-code", undefined, true),
+      ),
+    ).toBeGreaterThan(700);
+  });
 
   it("gives way to a daemon on a later port when an earlier one is free again", async () => {
     const held = await holdPort();

@@ -262,6 +262,51 @@ describe("DaemonClient", () => {
     }
   });
 
+  it("tells the daemon when it had a connection before", async () => {
+    const hellos: { reconnect?: boolean }[] = [];
+    const server = http.createServer((_, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({ product: "browsermcp", version: "2.0.0", pid: 4242 }),
+      );
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (ws) =>
+      ws.on("message", (data) => {
+        const message = JSON.parse(data.toString());
+        if (message.type === "hello") {
+          hellos.push(message);
+          ws.send(
+            JSON.stringify({ type: "welcome", protocol: 1, version: "2.0.0" }),
+          );
+        } else {
+          ws.send(JSON.stringify({ id: message.id, result: { tools: [] } }));
+        }
+      }),
+    );
+    await new Promise<void>((resolve) =>
+      server.listen(port, "127.0.0.1", resolve),
+    );
+    writeDaemonInfo(daemonInfoPath(home, port), {
+      port,
+      pid: 4242,
+      version: "2.0.0",
+      token: "t",
+    });
+    try {
+      const thin = client();
+      await thin.call("tools/list", {});
+      thin.close();
+      await thin.call("tools/list", {});
+      expect(hellos.map((hello) => !!hello.reconnect)).toEqual([false, true]);
+    } finally {
+      wss.close();
+      server.closeAllConnections();
+      server.close();
+      rmSync(daemonInfoPath(home, port), { force: true });
+    }
+  });
+
   it("asks the thin process for files, relative to its MCP root", async () => {
     const thin = client();
     expect(await run(thin, "write shot.txt hello")).toBe(
