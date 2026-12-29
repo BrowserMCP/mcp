@@ -18,7 +18,12 @@ import { daemonInfoPath, daemonStartingPath } from "@/daemon/paths";
 import { RELAY_HOST } from "@/relay/constants";
 import { extensionIdsFromEnv } from "@/relay/extension-ids";
 import type { Logger } from "@/utils/log";
-import { RpcPeer, type RpcHandlers, TOOL_CALL_TIMEOUT_MS } from "@/utils/rpc";
+import {
+  RpcPeer,
+  type RpcHandlers,
+  RpcTimeoutError,
+  TOOL_CALL_TIMEOUT_MS,
+} from "@/utils/rpc";
 import { compareVersions } from "@/version";
 
 export type DaemonClientOptions = {
@@ -67,12 +72,23 @@ export class DaemonClient {
     params: ClientToDaemonMethods[M]["params"],
   ): Promise<ClientToDaemonMethods[M]["result"]> {
     const peer = await this.connect();
-    return await peer.request(method, params, {
-      timeoutMs:
-        method === "tools/call"
-          ? (this.options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS + 30_000)
-          : undefined,
-    });
+    try {
+      return await peer.request(method, params, {
+        timeoutMs:
+          method === "tools/call"
+            ? (this.options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS + 30_000)
+            : undefined,
+      });
+    } catch (error) {
+      if (method === "tools/call" && error instanceof RpcTimeoutError) {
+        // The daemon didn't answer even past its own call timeout: close this session so the next call starts fresh
+        if (this.peer === peer) {
+          this.peer = null;
+        }
+        peer.close();
+      }
+      throw error;
+    }
   }
 
   close() {

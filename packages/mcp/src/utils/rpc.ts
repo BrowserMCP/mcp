@@ -13,6 +13,9 @@ export const RPC_TIMEOUT_MS = 30_000;
 /** How long the daemon lets one `tools/call` run before answering with an error. The thin process waits a little longer, so the daemon's answer arrives first */
 export const TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 
+/** Thrown by `RpcPeer.request()` when the peer doesn't answer within `timeoutMs` */
+export class RpcTimeoutError extends Error {}
+
 /**
  * JSON-RPC-style requests in both directions over one WebSocket, between the daemon and a thin process (after hello/welcome). `Out` is what this side calls, `In` what it answers
  */
@@ -55,12 +58,13 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
     }
     const id = this.nextId++;
     const message: RpcRequest = { id, method, params };
-    this.ws.send(JSON.stringify(message));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(
-          new Error(`No answer to ${method} within ${seconds(timeoutMs)}`),
+          new RpcTimeoutError(
+            `No answer to ${method} within ${seconds(timeoutMs)}`,
+          ),
         );
       }, timeoutMs);
       this.pending.set(id, {
@@ -68,11 +72,35 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
         reject,
         timer,
       });
+      try {
+        this.ws.send(JSON.stringify(message), (error) => {
+          if (!error) return;
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(error);
+        });
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
   close(code?: number, reason?: string) {
+    if (this.ws.readyState === this.ws.CLOSED) {
+      return;
+    }
     this.ws.close(code, reason);
+    const timer = setTimeout(() => {
+      if (this.ws.readyState !== this.ws.CLOSED) {
+        this.ws.terminate();
+      }
+    }, 1000);
+    timer.unref?.();
+    this.ws.once("close", () => clearTimeout(timer));
   }
 
   private onMessage(data: RawData) {
@@ -119,7 +147,15 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
       }
     }
     if (this.open) {
-      this.ws.send(JSON.stringify(response));
+      try {
+        this.ws.send(JSON.stringify(response), (error) => {
+          if (error) {
+            this.ws.terminate();
+          }
+        });
+      } catch {
+        this.ws.terminate();
+      }
     }
   }
 

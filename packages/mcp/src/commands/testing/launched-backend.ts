@@ -115,7 +115,9 @@ export class LaunchedBackend implements BrowserBackend {
       });
       child.on("exit", () => reject(new Error(`Chromium exited: ${output}`)));
     });
-    const browser = await chromium.connectOverCDP(wsEndpoint);
+    const browser = await chromium.connectOverCDP(wsEndpoint, {
+      isLocal: true,
+    });
     const context = browser.contexts()[0];
     const backend = new LaunchedBackend(child, browser, context, userDataDir);
     for (const page of context.pages()) backend.add(page);

@@ -262,6 +262,79 @@ describe("DaemonClient", () => {
     }
   });
 
+  it("drops a wedged session after a tools/call timeout and reconnects on the next call", async () => {
+    let connections = 0;
+    const server = http.createServer((_, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({ product: "browsermcp", version: "2.0.0", pid: 4242 }),
+      );
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (ws) => {
+      const id = ++connections;
+      ws.once("message", () => {
+        ws.send(
+          JSON.stringify({
+            type: "welcome",
+            protocol: 1,
+            version: "2.0.0",
+            sessionId: `s-${id}`,
+          }),
+        );
+        ws.on("message", (data) => {
+          const req = JSON.parse(data.toString()) as { id: number };
+          // First connection wedges forever; second connection answers normally
+          if (id === 2) {
+            ws.send(
+              JSON.stringify({
+                id: req.id,
+                result: { content: [{ type: "text", text: "recovered" }] },
+              }),
+            );
+          }
+        });
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(port, "127.0.0.1", resolve),
+    );
+    writeDaemonInfo(daemonInfoPath(home, port), {
+      port,
+      pid: 4242,
+      version: "2.0.0",
+      token: "t",
+    });
+    try {
+      const thin = new DaemonClient({
+        home,
+        port,
+        version: "2.0.0",
+        daemonCommand: ["false"],
+        client: () => ({ name: "claude-code" }),
+        capabilities: [],
+        files: createFileAccess(async () => [home]),
+        log: () => {},
+        toolCallTimeoutMs: 150,
+      });
+      clients.push(thin);
+      await expect(
+        thin.call("tools/call", { name: "browser", arguments: {} }),
+      ).rejects.toThrow("No answer to tools/call within 0 s");
+      const next = await thin.call("tools/call", {
+        name: "browser",
+        arguments: {},
+      });
+      expect((next.content[0] as { text: string }).text).toBe("recovered");
+      expect(connections).toBe(2);
+    } finally {
+      wss.close();
+      server.closeAllConnections();
+      server.close();
+      rmSync(daemonInfoPath(home, port), { force: true });
+    }
+  });
+
   it("tells the daemon when it had a connection before", async () => {
     const hellos: { reconnect?: boolean }[] = [];
     const server = http.createServer((_, response) => {

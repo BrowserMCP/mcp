@@ -112,9 +112,9 @@ export class BrowserSlot {
       if (!url) {
         return Promise.reject(new Error("The relay isn't listening yet"));
       }
-      // `noDefaults`: Playwright's default overrides (media emulation, downloads, fonts) stay off the user's tabs. It turns focus emulation on anyway since 1.66 (microsoft/playwright#44101), only for claimed tabs, the only ones the bridge shows it; the engine does too (`hiddenTabs`), which can turn it on again when something turned it off
+      // `isLocal`: the browser runs on this host, so `setInputFiles` uses `DOM.setFileInputFiles` directly instead of serializing file bytes as base64 through CDP. `noDefaults`: Playwright's default overrides (media emulation, downloads, fonts) stay off the user's tabs. It turns focus emulation on anyway since 1.66 (microsoft/playwright#44101), only for claimed tabs, the only ones the bridge shows it; the engine does too (`hiddenTabs`), which can turn it on again when something turned it off
       const promise = chromium
-        .connectOverCDP(url, { noDefaults: true })
+        .connectOverCDP(url, { isLocal: true, noDefaults: true })
         .then((browser) => {
           browser.on("disconnected", () => {
             if (this.browserPromise === promise) {

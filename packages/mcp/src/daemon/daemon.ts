@@ -37,10 +37,10 @@ import {
 import { RelayServer } from "@/relay/server";
 import type { Logger } from "@/utils/log";
 import {
+  errorMessage,
   RpcPeer,
   seconds,
   TOOL_CALL_TIMEOUT_MS,
-  withTimeout,
 } from "@/utils/rpc";
 
 export type DaemonOptions = {
@@ -64,6 +64,8 @@ export type DaemonOptions = {
   reconnectGraceMs?: number;
   /** How long one `tools/call` may run (`TOOL_CALL_TIMEOUT_MS`) */
   toolCallTimeoutMs?: number;
+  /** How often the daemon pings `/client` WebSockets to detect dead thin processes (30 s) */
+  clientPingIntervalMs?: number;
 };
 
 /** Another daemon already holds the port: this one exits and the thin processes use that one */
@@ -84,6 +86,7 @@ export type Daemon = {
 
 const IDLE_EXIT_MS = 10 * 60 * 1000;
 const SHUTDOWN_BUSY_WAIT_MS = 60_000;
+const CLIENT_PING_INTERVAL_MS = 30_000;
 const SUPERSEDED_CHECK_MS = 30_000;
 /** Well under `DAEMON_START_TIMEOUT_MS`, how long a thin process waits for the daemon it starts */
 export const BUSY_DAEMON_WAIT_MS = 10_000;
@@ -169,23 +172,39 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 
   const onClient = (ws: WebSocket) => {
-    const timeout = setTimeout(() => ws.close(1008, "Expected hello"), 10_000);
-    ws.once("close", () => clearTimeout(timeout));
+    ws.on("error", (error) => log("Client socket error:", error));
+    let terminateTimer: NodeJS.Timeout | undefined;
+    const closeSoon = (code: number, reason: string) => {
+      ws.close(code, reason);
+      clearTimeout(terminateTimer);
+      terminateTimer = setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          ws.terminate();
+        }
+      }, 1000);
+      terminateTimer.unref?.();
+    };
+    const timeout = setTimeout(() => closeSoon(1008, "Expected hello"), 10_000);
+    timeout.unref?.();
+    ws.once("close", () => {
+      clearTimeout(timeout);
+      clearTimeout(terminateTimer);
+    });
     ws.once("message", (data) => {
       clearTimeout(timeout);
       let hello: ClientHello;
       try {
         hello = JSON.parse(data.toString());
       } catch {
-        ws.close(1008, "Expected hello");
+        closeSoon(1008, "Expected hello");
         return;
       }
       if (hello.type !== "hello" || typeof hello.protocol !== "number") {
-        ws.close(1008, "Expected hello");
+        closeSoon(1008, "Expected hello");
         return;
       }
       if (hello.protocol > CLIENT_PROTOCOL_VERSION) {
-        ws.close(4001, "update-server");
+        closeSoon(4001, "update-server");
         return;
       }
       // Only IDs of the right shape, from a client that holds the token (`extensionIdsFromEnv` filters them)
@@ -210,18 +229,79 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         sessionId,
       };
       ws.send(JSON.stringify(welcome));
+      const activeCalls = new Set<AbortController>();
       const peer = new RpcPeer<DaemonToClientMethods, ClientToDaemonMethods>(
         ws,
         {
           "tools/list": async () => ({ tools: engine.tools(sessionId) }),
-          "tools/call": async ({ name, arguments: args }) =>
-            await withTimeout(
-              engine.callTool(sessionId, name, args),
-              options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS,
-              `The call didn't finish within ${seconds(options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`,
-            ),
+          "tools/call": async ({ name, arguments: args }) => {
+            const timeoutMs = options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS;
+            const message = `The call didn't finish within ${seconds(timeoutMs)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`;
+            const controller = new AbortController();
+            activeCalls.add(controller);
+            let timer: NodeJS.Timeout | undefined;
+            let cleanupAbort: (() => void) | undefined;
+            try {
+              const call = engine.callTool(sessionId, name, args, {
+                signal: controller.signal,
+              });
+              call.catch(() => {});
+              const aborted = new Promise<never>((_, reject) => {
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  const reason = controller.signal.reason;
+                  reject(
+                    reason instanceof Error
+                      ? reason
+                      : new Error(reason ? String(reason) : "Call aborted"),
+                  );
+                };
+                if (controller.signal.aborted) {
+                  onAbort();
+                  return;
+                }
+                controller.signal.addEventListener("abort", onAbort, {
+                  once: true,
+                });
+                cleanupAbort = () =>
+                  controller.signal.removeEventListener("abort", onAbort);
+                timer = setTimeout(() => {
+                  log(
+                    `Session ${sessionId}: tools/call (${name}) timed out after ${seconds(timeoutMs)}`,
+                  );
+                  controller.abort(new Error(message));
+                }, timeoutMs);
+                timer.unref?.();
+              });
+              return await Promise.race([call, aborted]);
+            } finally {
+              clearTimeout(timer);
+              cleanupAbort?.();
+              activeCalls.delete(controller);
+            }
+          },
         },
       );
+      let alive = true;
+      ws.on("pong", () => {
+        alive = true;
+      });
+      ws.on("message", () => {
+        alive = true;
+      });
+      const pingTimer = setInterval(() => {
+        if (!alive) {
+          log(`Session ${sessionId} stopped answering pings; closing`);
+          ws.terminate();
+          return;
+        }
+        alive = false;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.ping();
+        }
+      }, options.clientPingIntervalMs ?? CLIENT_PING_INTERVAL_MS);
+      pingTimer.unref?.();
+
       const app = appFromClient(hello.client);
       log(
         `Session ${sessionId} opened: ${app.name} (${hello.client.name} ${hello.client.version ?? ""}, thin ${hello.version}, pid ${hello.pid})`,
@@ -236,6 +316,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         app,
         capabilities: hello.capabilities ?? [],
         io: {
+          async resolveFile(path) {
+            try {
+              const result = await peer.request("resolveFile", { path });
+              return result.path;
+            } catch (error) {
+              if (errorMessage(error) === "Unknown method: resolveFile") {
+                return null;
+              }
+              throw error;
+            }
+          },
           async readFile(path) {
             const file = await peer.request("readFile", { path });
             return {
@@ -255,6 +346,11 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         },
       });
       ws.on("close", () => {
+        clearInterval(pingTimer);
+        for (const controller of activeCalls) {
+          controller.abort(new Error("Session closed"));
+        }
+        activeCalls.clear();
         sessions.delete(sessionId);
         log(`Session ${sessionId} closed`);
         engine

@@ -1,5 +1,12 @@
 /** Runs the engine against `LaunchedBackend` and the fixture pages, for tests and the eval */
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -15,6 +22,20 @@ import type { Capability, CommandEngine, SessionIO } from "@/contracts";
 export function rootedIO(root: string): SessionIO {
   const resolve = (file: string) => path.resolve(root, file);
   return {
+    async resolveFile(file) {
+      const full = resolve(file);
+      const info = statSync(full);
+      if (info.isDirectory()) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, read '${full}'`,
+        );
+      }
+      if (!info.isFile()) {
+        throw new Error(`Not a regular file: '${full}'`);
+      }
+      accessSync(full, constants.R_OK);
+      return full;
+    },
     async readFile(file) {
       const full = resolve(file);
       return {
@@ -40,9 +61,11 @@ export async function startHarness(
     LaunchedBackend.launch(options),
     serveFixtures(),
   ]);
+  const logs: string[] = [];
   const engine = createCommandEngine({
     backend,
     idleReleaseMs: options.idleReleaseMs,
+    log: (...args) => void logs.push(args.map(String).join(" ")),
   });
   const root = mkdtempSync(path.join(tmpdir(), "browsermcp-root-"));
   let sessions = 0;
@@ -50,19 +73,29 @@ export async function startHarness(
   function openSession(
     appId = "test-app",
     capabilities: Capability[] = [],
+    io: SessionIO = rootedIO(root),
   ): string {
     const id = `s${++sessions}`;
     engine.openSession({
       id,
       app: { id: appId, name: appId },
       capabilities,
-      io: rootedIO(root),
+      io,
     });
     return id;
   }
 
-  async function call(session: string, commands: string | string[]) {
-    const result = await engine.callTool(session, "browser", { commands });
+  async function call(
+    session: string,
+    commands: string | string[],
+    callOptions?: { signal?: AbortSignal },
+  ) {
+    const result = await engine.callTool(
+      session,
+      "browser",
+      { commands },
+      callOptions,
+    );
     const text = result.content
       .filter((item) => item.type === "text")
       .map((item) => (item as { text: string }).text)
@@ -75,6 +108,7 @@ export async function startHarness(
     fixtures,
     engine,
     root,
+    logs,
     openSession,
     call,
     /** Runs commands in a session and returns the text */

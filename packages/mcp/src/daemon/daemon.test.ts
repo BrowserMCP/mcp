@@ -27,7 +27,12 @@ import {
   RELAY_PORTS,
 } from "@browsermcp/protocol";
 
-import { CLIENT_PROTOCOL_VERSION, type ClientHello } from "@/contracts";
+import { createCommandEngine } from "@/commands/engine";
+import {
+  type BrowserBackend,
+  CLIENT_PROTOCOL_VERSION,
+  type ClientHello,
+} from "@/contracts";
 import {
   BUSY_DAEMON_WAIT_MS,
   type Daemon,
@@ -262,6 +267,150 @@ describe("startDaemon", () => {
     );
     expect(response.error?.message).toMatch(/didn't finish within/);
     ws.close();
+  });
+
+  it("releases the session lock and logs when a command engine call times out or the client disconnects", async () => {
+    const port = await freePort();
+    const logs: string[] = [];
+    let hangWhenReady = true;
+    const hangingBackend: BrowserBackend = {
+      connected: true,
+      paused: false,
+      unavailableReason: () => null,
+      whenReady: () =>
+        hangWhenReady ? new Promise(() => {}) : Promise.resolve(),
+      browsers: () => [],
+      tabs: () => [],
+      findTab: async () => undefined,
+      tabClosed: () => false,
+      createTab: async () => 1,
+      closeTab: async () => {},
+      activateTab: async () => {},
+      groupTab: async () => {},
+      noteActivity: () => {},
+      page: async () => {
+        throw new Error("no page");
+      },
+      cdpSession: async () => {
+        throw new Error("no cdp");
+      },
+      release: async () => {},
+      isClaimed: () => false,
+      on: () => () => {},
+    };
+    const daemon = await start({
+      port,
+      toolCallTimeoutMs: 200,
+      log: (...args) => void logs.push(args.map(String).join(" ")),
+      createEngine: ({ log }) =>
+        createCommandEngine({ backend: hangingBackend, log }),
+    });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+    const ws = await openSession(port, token);
+    const rpc = (id: number, commands: string) =>
+      new Promise<{
+        id: number;
+        result?: { content: { text?: string }[]; isError?: boolean };
+        error?: { message: string };
+      }>((resolve) => {
+        const onMessage = (data: WebSocket.RawData) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.id === id) {
+            ws.off("message", onMessage);
+            resolve(msg);
+          }
+        };
+        ws.on("message", onMessage);
+        ws.send(
+          JSON.stringify({
+            id,
+            method: "tools/call",
+            params: { name: "browser", arguments: { commands } },
+          }),
+        );
+      });
+
+    // Call 1 hangs in backend.whenReady and hits toolCallTimeoutMs
+    const first = await rpc(1, "tab list");
+    expect(first.error?.message).toMatch(/didn't finish within/);
+    expect(logs.some((line) => /timed out/i.test(line))).toBe(true);
+    expect(daemon.engine.busy()).toBe(false);
+
+    // Call 2 on the same session must NOT be blocked by Call 1's session lock
+    hangWhenReady = false;
+    const second = await rpc(2, "tab list");
+    expect(second.error).toBeUndefined();
+    expect(second.result?.content[0]?.text).toContain("(no tabs)");
+
+    // Now start another hanging call and disconnect the client mid-call
+    hangWhenReady = true;
+    ws.send(
+      JSON.stringify({
+        id: 3,
+        method: "tools/call",
+        params: { name: "browser", arguments: { commands: "tab list" } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(daemon.engine.busy()).toBe(true);
+    ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(daemon.engine.busy()).toBe(false);
+  });
+
+  it("closes unresponsive client sessions that stop answering pings", async () => {
+    const port = await freePort();
+    const daemon = await start({ port, clientPingIntervalMs: 60 });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+    const engine = daemon.engine as ReturnType<typeof createStubEngine> & {
+      sessions: Map<string, unknown>;
+    };
+    // Raw TCP client that completes the WS handshake and hello, then never sends pong frames
+    const key = Buffer.from("0123456789abcdef").toString("base64");
+    const socket = net.connect(port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("connect", () => {
+        socket.write(
+          `GET /client?token=${token} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      socket.once("data", () => resolve());
+    });
+    // Send a masked text frame containing ClientHello
+    const payload = Buffer.from(
+      JSON.stringify({
+        type: "hello",
+        protocol: CLIENT_PROTOCOL_VERSION,
+        version: "2.0.0",
+        client: { name: "claude-code" },
+        capabilities: [],
+        pid: process.pid,
+      }),
+    );
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, 0x80 | payload.length])
+        : Buffer.from([
+            0x81,
+            0x80 | 126,
+            payload.length >> 8,
+            payload.length & 0xff,
+          ]);
+    const masked = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i++) {
+      masked[i] = payload[i]! ^ mask[i % 4]!;
+    }
+    socket.write(Buffer.concat([header, mask, masked]));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(engine.sessions.size).toBe(1);
+    // After two ping intervals without pong, the daemon terminates the dead socket and cleans up the session
+    const closed = new Promise<void>((resolve) =>
+      socket.once("close", resolve),
+    );
+    await closed;
+    await vi.waitFor(() => expect(engine.sessions.size).toBe(0));
   });
 
   it("opens a session per thin process and exits once idle", async () => {

@@ -211,4 +211,24 @@ describe("createFileAccess", () => {
       mimeType: "application/json",
     });
   });
+
+  it("resolves readable files and rejects missing paths or directories", async () => {
+    writeFileSync(path.join(root, "archive.zip"), "zip");
+    mkdirSync(path.join(root, "subdir"));
+    const files = createFileAccess(async () => [root], home);
+    await expect(files.resolveFile({ path: "archive.zip" })).resolves.toEqual({
+      path: path.join(root, "archive.zip"),
+    });
+    await expect(files.resolveFile({ path: "missing.zip" })).rejects.toThrow(
+      /ENOENT/,
+    );
+    await expect(files.resolveFile({ path: "subdir" })).rejects.toThrow(
+      /EISDIR/,
+    );
+    if (process.platform !== "win32") {
+      await expect(files.resolveFile({ path: "/dev/null" })).rejects.toThrow(
+        /Not a regular file/,
+      );
+    }
+  });
 });
