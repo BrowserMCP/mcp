@@ -23,6 +23,7 @@ import type { BrowserSlot } from "@/relay/browser-slot";
 import {
   browserDisconnectedMessage,
   noSuchTabMessage,
+  otherDaemonMessage,
   PAUSED_MESSAGE,
   rejectedExtensionMessage,
   TAB_DETACHED_MESSAGE,
@@ -322,6 +323,22 @@ describe("RelayBackend", () => {
     const again = Date.now();
     await relay.backend.whenReady();
     expect(Date.now() - again).toBeLessThan(100);
+  });
+
+  it("waits for the browser of another daemon that's gone since the last call", async () => {
+    await relay.close();
+    let other: number | null = 9999;
+    relay = await startTestBackend({
+      reconnectGraceMs: 1500,
+      findOtherDaemon: async () => other,
+    });
+    await relay.backend.whenReady();
+    expect(relay.backend.unavailableReason()).toBe(otherDaemonMessage(9999));
+
+    other = null;
+    setTimeout(() => void connect(), 300);
+    await relay.backend.whenReady();
+    expect(relay.backend.unavailableReason()).toBeNull();
   });
 
   it("returns a new tab once the extension reports it", async () => {

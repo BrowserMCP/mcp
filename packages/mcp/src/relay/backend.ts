@@ -29,6 +29,7 @@ import {
   browserDisconnectedMessage,
   noSuchBrowserMessage,
   noSuchTabMessage,
+  otherDaemonMessage,
   PAUSED_MESSAGE,
   TAB_DETACHED_MESSAGE,
   tooManyBrowsersReason,
@@ -46,8 +47,10 @@ export type RelayBackendOptions = Omit<
   log: Logger;
   /** How long `page()` waits for Playwright to see a claimed tab */
   pageTimeoutMs?: number;
-  /** How long after the daemon starts, or a browser disconnects, `whenReady()` waits for it to (re)connect. The extension retries every 1–5 s */
+  /** How long after the daemon starts, a browser disconnects or another daemon exits, `whenReady()` waits for it to (re)connect. The extension retries every 1–5 s */
   reconnectGraceMs?: number;
+  /** The port of another daemon the browser may be connected to instead, asked by `whenReady()` when none is connected here */
+  findOtherDaemon?: () => Promise<number | null>;
   reattachDelayMs?: number;
   /** How long `findTab()` and `page()` wait for a browser to report a tab it doesn't list yet (1 s) */
   unknownTabWaitMs?: number;
@@ -89,9 +92,13 @@ export class RelayBackend implements BrowserBackend {
   /** The last extension `/extension` refused by Origin, until one connects: `unavailableReason()` names it, since the extension only retries */
   private rejectedExtension: { id: string | undefined; at: number } | null =
     null;
+  /** Another daemon's port, as of the last `whenReady()`, for `unavailableReason()` */
+  private otherDaemonPort: number | null = null;
   private cdpUrl: string | null = null;
   /** When the daemon started: a browser is expected soon after */
   private readonly startedAt = Date.now();
+  /** When `expectBrowser()` was last called */
+  private expectedAt = 0;
   private closing = false;
   private readonly listeners = {
     state: new Set(),
@@ -492,7 +499,9 @@ export class RelayBackend implements BrowserBackend {
       if (this.lastProblem === "update-server") {
         return UPDATE_SERVER_MESSAGE;
       }
-      return NO_EXTENSION_MESSAGE;
+      return this.otherDaemonPort === null
+        ? NO_EXTENSION_MESSAGE
+        : otherDaemonMessage(this.otherDaemonPort);
     }
     if (
       connected.every((slot) => slot.connection!.state.pairing === "pending")
@@ -502,6 +511,11 @@ export class RelayBackend implements BrowserBackend {
         .join("\n");
     }
     return null;
+  }
+
+  /** Another daemon exited, so its browser is expected here within seconds: `whenReady()` waits for it */
+  expectBrowser() {
+    this.expectedAt = Date.now();
   }
 
   async whenReady(tabId?: number | null): Promise<void> {
@@ -526,12 +540,25 @@ export class RelayBackend implements BrowserBackend {
       }
       const expectedSince = Math.max(
         this.startedAt,
+        this.expectedAt,
         ...this.slots.map((other) => other.disconnectedAt),
       );
       return now >= expectedSince + grace;
     };
-    while (!ready()) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    const waitUntilReady = async () => {
+      while (!ready()) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    await waitUntilReady();
+    const before = this.otherDaemonPort;
+    this.otherDaemonPort = this.connected
+      ? null
+      : ((await this.options.findOtherDaemon?.()) ?? null);
+    if (before !== null && this.otherDaemonPort === null && !this.connected) {
+      // It's gone since the last call
+      this.expectBrowser();
+      await waitUntilReady();
     }
   }
 

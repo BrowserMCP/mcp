@@ -48,8 +48,11 @@ export type DaemonClientOptions = {
 /** `daemon.starting.json`: a thin process is starting (or replacing) the daemon with this version */
 type DaemonStarting = { version: string; pid: number; at: number };
 
+/** How long a daemon has to start: on a busy machine, it first waits for a daemon that doesn't answer (`BUSY_DAEMON_WAIT_MS`) */
+export const DAEMON_START_TIMEOUT_MS = 30_000;
+
 /** How long after a newer thin process said it's starting a daemon an older one waits for it, rather than starting its own */
-const STARTING_GRACE_MS = 15_000;
+const STARTING_GRACE_MS = DAEMON_START_TIMEOUT_MS;
 
 type Peer = RpcPeer<ClientToDaemonMethods, DaemonToClientMethods>;
 
@@ -59,6 +62,8 @@ type Peer = RpcPeer<ClientToDaemonMethods, DaemonToClientMethods>;
 export class DaemonClient {
   private peer: Peer | null = null;
   private connecting: Promise<Peer> | null = null;
+  /** Had a connection before, for `hello.reconnect` */
+  private wasConnected = false;
 
   constructor(private readonly options: DaemonClientOptions) {}
 
@@ -186,7 +191,8 @@ export class DaemonClient {
       env: { ...process.env, BROWSER_MCP_HOME: this.options.home },
     });
     child.unref();
-    const deadline = Date.now() + (this.options.startTimeoutMs ?? 15_000);
+    const deadline =
+      Date.now() + (this.options.startTimeoutMs ?? DAEMON_START_TIMEOUT_MS);
     try {
       while (Date.now() < deadline) {
         if (await this.findDaemon()) {
@@ -289,6 +295,7 @@ export class DaemonClient {
           capabilities: this.options.capabilities,
           pid: process.pid,
           extensionIds: extensionIdsFromEnv(),
+          reconnect: this.wasConnected,
         };
         ws.send(JSON.stringify(hello));
       });
@@ -309,6 +316,7 @@ export class DaemonClient {
           this.options.log("Disconnected from the Browser MCP daemon");
         });
         ws.on("error", () => {});
+        this.wasConnected = true;
         this.options.log(
           `Connected to the Browser MCP daemon ${welcome.version} on port ${info.port}`,
         );

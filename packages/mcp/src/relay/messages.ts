@@ -31,6 +31,11 @@ export function rejectedExtensionMessage(extensionId: string): string {
   return `The extension ${extensionId} tried to connect but isn't allowed. If it's a development build, add its ID to BROWSER_MCP_EXTENSION_IDS (comma-separated) in the AI app's MCP config for @browsermcp/mcp and restart the AI app or reconnect the MCP server`;
 }
 
+/** No browser is connected here, but another daemon answers on `port`: the extension connects to one daemon, the first that answers on `RELAY_PORTS` */
+export function otherDaemonMessage(port: number): string {
+  return `No browser is connected to this Browser MCP server. Another one is running on port ${port}, and the browser may be connected to that one instead. It normally exits by itself within a minute: try again then. If it doesn't, ask the user to quit the process that listens on port ${port}, and the browser connects here by itself. If the Browser MCP extension isn't installed: ${HOME_PAGE}`;
+}
+
 export const TAB_DETACHED_MESSAGE =
   "The tab detached from the debugger before it was ready, so Browser MCP let it go. Another extension on the page may keep putting its frame back. Try again, or use another tab";
 
