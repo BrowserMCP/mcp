@@ -49,6 +49,44 @@ export const legacyServerItem = storage.defineItem<boolean>(
   { fallback: false },
 );
 
+/**
+ * The user clicked **Allow cookies** in the popup. In `storage.local`, so it survives browser restarts. Until then, cookie CDP commands are refused and the popup offers the button
+ */
+export const cookiesAllowedItem = storage.defineItem<boolean>(
+  "local:cookiesAllowed",
+  { fallback: false },
+);
+
+/** A cookie command was refused, so the popup shows **Allow cookies** until the user clicks it */
+export const cookiesRequestedItem = storage.defineItem<boolean>(
+  "session:cookiesRequested",
+  { fallback: false },
+);
+
+/**
+ * Sites whose cookies an AI app has read after **Allow cookies**. Newest first.
+ * In `storage.local`, so the settings list survives browser restarts
+ */
+export const cookieSitesItem = storage.defineItem<string[]>(
+  "local:cookieSites",
+  { fallback: [] },
+);
+
+/**
+ * Sites the user removed in Settings. Cookie commands for these hosts are refused until **Allow cookies** again.
+ * In `storage.local`, so a removed site stays removed across browser restarts
+ */
+export const revokedCookieSitesItem = storage.defineItem<string[]>(
+  "local:revokedCookieSites",
+  { fallback: [] },
+);
+
+/** Hosts named by the cookie command that is waiting for **Allow cookies**, so Allow restores only those sites */
+export const cookiesRequestedSitesItem = storage.defineItem<string[]>(
+  "session:cookiesRequestedSites",
+  { fallback: [] },
+);
+
 /** The daemon keys (base64 SPKI) the user clicked **Allow** for. In `storage.local`, so pairing survives browser restarts and updates */
 export const pairedDaemonKeysItem = storage.defineItem<string[]>(
   "local:pairedDaemonKeys",

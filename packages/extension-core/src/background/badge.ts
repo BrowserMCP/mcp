@@ -8,6 +8,8 @@ const ATTENTION_COLOR = "#f9ab00";
 export type BadgeState = {
   /** A daemon waits for **Allow** */
   pairingPending: boolean;
+  /** A cookie command waits for **Allow cookies** */
+  cookiesPending?: boolean;
   /** A 0.1.x server answers on the legacy port */
   legacyServer: boolean;
   /** How many tabs the debugger is attached to */
@@ -17,7 +19,7 @@ export type BadgeState = {
 };
 
 export function getBadge(state: BadgeState): { text: string; color: string } {
-  if (state.pairingPending) {
+  if (state.pairingPending || state.cookiesPending) {
     return { text: "?", color: ATTENTION_COLOR };
   }
   if (state.legacyServer) {
@@ -29,7 +31,7 @@ export function getBadge(state: BadgeState): { text: string; color: string } {
   };
 }
 
-/** Shows on the toolbar icon how many tabs agents are using, in the color of the app that acted last, or "?" (Allow) or "!" (an old server) */
+/** Shows on the toolbar icon how many tabs agents are using, in the color of the app that acted last, or "?" (Allow, or Allow cookies) or "!" (an old server) */
 export async function updateBadge(state: BadgeState): Promise<void> {
   const { text, color } = getBadge(state);
   await Promise.all([

@@ -530,6 +530,19 @@ get text getByRole('listitem').first()`,
     expect(await h.run(s, "upload #file ../missing.txt")).toContain("ENOENT");
   });
 
+  it("reads the page's HttpOnly cookies, which document.cookie cannot", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/cookies")}`);
+    const fromDocument = await h.run(s, `eval "() => document.cookie"`);
+    expect(fromDocument).toContain("visible=from-document");
+    expect(fromDocument).not.toContain("auth_token");
+    const fromJar = await h.run(s, "cookies");
+    expect(fromJar).toContain("auth_token");
+    expect(fromJar).toContain("http-only-secret");
+    expect(fromJar).toContain('"httpOnly":true');
+    expect(fromJar).toContain("visible");
+  });
+
   it("evaluates functions and expressions in the page", async () => {
     const s = session();
     await h.run(s, `goto ${u("/misc")}`);

@@ -413,6 +413,56 @@ const BODY_TIMEOUT_MS = 10_000;
 
 const URL_ARG = (args: ParsedArgs) => positional(args, 0, "<url>");
 
+/** An http(s) page URL, or an error the model can act on */
+function httpPageUrl(url: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new StepError(`This page has no HTTP cookies (${url})`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new StepError(`This page has no HTTP cookies (${url})`);
+  }
+  return parsed;
+}
+
+/** Whether a cookie domain would be sent to this host. A leading dot is a domain cookie */
+function cookieApplies(domain: string, host: string): boolean {
+  const normalized = domain.toLowerCase().replace(/^\./, "");
+  if (!normalized) return false;
+  const pageHost = host.toLowerCase();
+  return pageHost === normalized || pageHost.endsWith(`.${normalized}`);
+}
+
+/** Cookies the current page would send, including HttpOnly ones `document.cookie` cannot read */
+async function readCookies(ctx: StepContext) {
+  const page = await ctx.page();
+  const parsed = httpPageUrl(page.url());
+  const cdp = await ctx.internalCdp();
+  const { cookies } = await cdp.send("Network.getCookies", {
+    urls: [page.url()],
+  });
+  const visible = cookies
+    .filter((cookie) => cookieApplies(cookie.domain, parsed.hostname))
+    .map((cookie) => ({
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path,
+      expires: cookie.expires,
+      httpOnly: cookie.httpOnly,
+      secure: cookie.secure,
+      session: cookie.session,
+      ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+    }));
+  ctx.print(
+    visible.length
+      ? cap(compactJson(visible), readCap(ctx.args.flags.max), "raise --max")
+      : "(no cookies)",
+  );
+}
+
 export const COMMANDS: CommandDef[] = [
   {
     name: "goto",
@@ -1066,7 +1116,7 @@ export const COMMANDS: CommandDef[] = [
     name: "eval",
     usage:
       'eval "<function>" [<target>]   # runs in the page; e.g. eval "() => location.href"',
-    help: 'Runs JavaScript in the page and prints the result as JSON: a function (async is fine; with a target it gets the element) or an expression. E.g. eval "() => document.title", eval "el => el.dataset" e5.',
+    help: 'Runs JavaScript in the page and prints the result as JSON: a function (async is fine; with a target it gets the element) or an expression. E.g. eval "() => document.title", eval "el => el.dataset" e5. Page script cannot read HttpOnly cookies; use `cookies` for those.',
     flags: { max: true },
     maxArgs: 2,
     async run(ctx) {
@@ -1080,6 +1130,14 @@ export const COMMANDS: CommandDef[] = [
         cap(compactJson(result), readCap(ctx.args.flags.max), "return less"),
       );
     },
+  },
+  {
+    name: "cookies",
+    usage: "cookies   # this page's cookies, including HttpOnly",
+    help: "Prints the cookies the current page would send, including HttpOnly ones (`document.cookie` and `eval` cannot read those). The first time, open the Browser MCP popup and click Allow cookies; that choice is remembered, and later cookie commands are allowed. JSON fields: name, value, domain, path, expires, httpOnly, secure, session, sameSite.",
+    flags: { max: true },
+    reads: true,
+    run: readCookies,
   },
   {
     name: "console",

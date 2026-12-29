@@ -84,5 +84,11 @@ export type BrowserControlView = {
   relayPort: number | null;
   /** The name the user gave this browser profile (`ExtensionState.label`), or `null` */
   label: string | null;
+  /** The user clicked **Allow cookies**, stored across browser restarts */
+  cookiesAllowed: boolean;
+  /** A cookie command was refused, so the popup shows **Allow cookies** */
+  cookiesRequested: boolean;
+  /** Sites whose cookies an AI app has read since **Allow cookies**, newest first */
+  cookieSites: string[];
   apps: BrowserControlApp[];
 };
