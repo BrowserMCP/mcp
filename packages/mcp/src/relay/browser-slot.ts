@@ -114,7 +114,7 @@ export class BrowserSlot {
       if (!url) {
         return Promise.reject(new Error("The relay isn't listening yet"));
       }
-      // `noDefaults`: Playwright's default overrides (focus emulation, media emulation, downloads) stay off the user's tabs; the engine turns focus emulation on itself for the tabs it claims (`hiddenTabs`)
+      // `noDefaults`: Playwright's default overrides (media emulation, downloads, fonts) stay off the user's tabs. It turns focus emulation on anyway since 1.66 (microsoft/playwright#44101), only for claimed tabs, the only ones the bridge shows it; the engine does too (`hiddenTabs`), which can turn it on again when something turned it off
       const promise = chromium
         .connectOverCDP(url, { noDefaults: true })
         .then((browser) => {

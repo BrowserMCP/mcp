@@ -13,6 +13,8 @@ export async function runDaemon(options: {
   version: string;
   createEngine: CreateCommandEngine;
   idleExitMs?: number;
+  /** Instead of `RELAY_PORTS` (tests) */
+  ports?: readonly number[];
 }) {
   const command = new Command()
     .name("browsermcp-daemon")
@@ -35,6 +37,7 @@ export async function runDaemon(options: {
     const daemon = await startDaemon({
       home,
       port,
+      ports: options.ports,
       version: options.version,
       createEngine: options.createEngine,
       idleExitMs: options.idleExitMs,
