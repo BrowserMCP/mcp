@@ -52,7 +52,9 @@ export class BrowserSlot {
   disconnectedAt = 0;
   /** Its tabs' public IDs (the backend's), by Chrome tab ID */
   readonly publicIds = new Map<number, number>();
-  /** Its tabs' URLs when it last disconnected, by Chrome tab ID: on its return, a tab with another URL is taken for another tab (Chrome restarted and numbers its tabs anew) */
+  /** The paired extension's browser session at disconnect, if known. */
+  sessionWhenLeft: string | undefined;
+  /** Tabs open at disconnect, by Chrome tab ID. Their URLs are a fallback when session continuity is unknown. */
   urlsWhenLeft = new Map<number, string>();
   /** Chrome tab IDs it had public IDs for when it reconnected, until a paired state shows whether they still name the same tabs (`urlsWhenLeft`) */
   unverified = new Set<number>();

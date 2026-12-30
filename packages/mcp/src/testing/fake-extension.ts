@@ -195,6 +195,8 @@ export type FakeExtensionOptions = {
   userAgent?: string;
   /** `hello.browserId`, as extensions from 2.3 send (`createBrowserId()`). Default: none, like 2.2 */
   browserId?: string;
+  /** Only reported in paired states, like the real extension. */
+  browserSessionId?: string;
   /** The window its tabs are in. Window IDs tell browsers without a `browserId` apart. Default: 1 */
   windowId?: number;
   /** `state.label`, the name the user gave the profile */
@@ -228,6 +230,7 @@ export class FakeExtension {
   code: string | null = null;
   /** `state.label` */
   label: string | undefined;
+  private browserSessionId: string | undefined;
   /** `state.lastFocusedAt`, set by `focus()` */
   lastFocusedAt: number | undefined;
   private windowId = 1;
@@ -276,6 +279,7 @@ export class FakeExtension {
     extension.port = options.port;
     extension.windowId = options.windowId ?? 1;
     extension.label = options.label;
+    extension.browserSessionId = options.browserSessionId;
     extension.stateDelayMs = options.stateDelayMs ?? 10;
     await new Promise((resolve, reject) => {
       ws.once("open", resolve);
@@ -477,6 +481,9 @@ export class FakeExtension {
       tabs,
       paused: this.paused,
       pairing: this.pairing,
+      ...(this.pairing === "paired" && this.browserSessionId
+        ? { browserSessionId: this.browserSessionId }
+        : {}),
       ...(this.label ? { label: this.label } : {}),
       ...(this.lastFocusedAt ? { lastFocusedAt: this.lastFocusedAt } : {}),
     };

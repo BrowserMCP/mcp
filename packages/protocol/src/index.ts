@@ -230,6 +230,8 @@ export type ExtensionState = {
   paused: boolean;
   /** `pending` until the user clicks **Allow** for this daemon's key; `tabs` is empty and every request fails meanwhile */
   pairing: "paired" | "pending";
+  /** Random ID in `chrome.storage.session`, sent only when paired. Unlike `hello.browserId`, it changes when Chrome restarts and may reuse tab IDs. */
+  browserSessionId?: string;
   /** The name the user gave this browser profile in the popup's settings, e.g. `Work`. Absent until they set one, when the daemon names it after `BrowserInfo.name` (`Chrome 2`). Agents see it only while several browsers are connected. Like `tabs`, only sent once paired: never in `hello`'s state, so a program on the port can't read it */
   label?: string;
   /** When a normal window of this browser profile last gained focus (`chrome.windows.onFocusChanged`, ms since the epoch), so the daemon opens agents' new tabs in the browser the user used last. Absent until one has. Only sent once paired, like `label` */
