@@ -34,6 +34,7 @@ import {
   extensionIdsFromEnv,
   readDevExtensionIds,
 } from "@/relay/extension-ids";
+import { pageTimeoutMsFromEnv, parsePageTimeoutMs } from "@/relay/page-timeout";
 import { RelayServer } from "@/relay/server";
 import type { Logger } from "@/utils/log";
 import {
@@ -62,6 +63,8 @@ export type DaemonOptions = {
   busyDaemonWaitMs?: number;
   /** `RelayBackendOptions.reconnectGraceMs` */
   reconnectGraceMs?: number;
+  /** How long commands wait for a claimed tab's Page (`BROWSER_MCP_PAGE_TIMEOUT_MS`, or 15 s) */
+  pageTimeoutMs?: number;
   /** How long one `tools/call` may run (`TOOL_CALL_TIMEOUT_MS`) */
   toolCallTimeoutMs?: number;
 };
@@ -122,6 +125,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     identity,
     log,
     reconnectGraceMs: options.reconnectGraceMs,
+    pageTimeoutMs: options.pageTimeoutMs ?? pageTimeoutMsFromEnv(),
     findOtherDaemon: () => findOtherDaemon(options, relay.port),
   });
   const engine = options.createEngine({ backend, log });
@@ -201,6 +205,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
             `Allowing extension ${id} (BROWSER_MCP_EXTENSION_IDS of a session)`,
           );
         }
+      }
+      const pageTimeoutMs = parsePageTimeoutMs(hello.pageTimeoutMs);
+      if (pageTimeoutMs !== undefined) {
+        backend.setPageTimeoutMs(pageTimeoutMs);
       }
       const sessionId = randomUUID();
       const welcome: DaemonWelcome = {

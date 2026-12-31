@@ -55,6 +55,8 @@ export type ClientHello = {
   pid: number;
   /** The thin process's `BROWSER_MCP_EXTENSION_IDS`: the daemon allows these extensions on `/extension` too, so a changed MCP config doesn't need the daemon restarted. Whoever holds the token already controls the browser */
   extensionIds?: string[];
+  /** The thin process's `BROWSER_MCP_PAGE_TIMEOUT_MS`: how long commands wait for a claimed tab's Page, so a changed MCP config doesn't need the daemon restarted */
+  pageTimeoutMs?: number;
   /** The thin process was connected to a daemon before, which has exited: the browser that was connected to it is on its way too */
   reconnect?: boolean;
 };

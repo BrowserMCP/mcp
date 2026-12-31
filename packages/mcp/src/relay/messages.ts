@@ -39,6 +39,10 @@ export function otherDaemonMessage(port: number): string {
 export const TAB_DETACHED_MESSAGE =
   "The tab detached from the debugger before it was ready, so Browser MCP let it go. Another extension on the page may keep putting its frame back. Try again, or use another tab";
 
+export function pageTimeoutMessage(timeoutMs: number): string {
+  return `The tab didn't become ready in time (waited ${timeoutMs} ms). Set BROWSER_MCP_PAGE_TIMEOUT_MS to give it longer`;
+}
+
 /** `browser`: the tab's browser's label, while several are connected */
 export function noSuchTabMessage(tabId: number, browser?: string): string {
   return `There's no tab ${tabId} in ${browser ?? "the connected browser"}. Run \`tab list\``;

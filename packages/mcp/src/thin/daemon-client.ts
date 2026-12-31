@@ -17,6 +17,7 @@ import { fetchStatus, readDaemonInfo } from "@/daemon/info";
 import { daemonInfoPath, daemonStartingPath } from "@/daemon/paths";
 import { RELAY_HOST } from "@/relay/constants";
 import { extensionIdsFromEnv } from "@/relay/extension-ids";
+import { pageTimeoutMsFromEnv } from "@/relay/page-timeout";
 import type { Logger } from "@/utils/log";
 import { RpcPeer, type RpcHandlers, TOOL_CALL_TIMEOUT_MS } from "@/utils/rpc";
 import { compareVersions } from "@/version";
@@ -279,6 +280,7 @@ export class DaemonClient {
           capabilities: this.options.capabilities,
           pid: process.pid,
           extensionIds: extensionIdsFromEnv(),
+          pageTimeoutMs: pageTimeoutMsFromEnv(),
           reconnect: this.wasConnected,
         };
         ws.send(JSON.stringify(hello));

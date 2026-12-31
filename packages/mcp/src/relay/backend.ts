@@ -99,6 +99,7 @@ export class RelayBackend implements BrowserBackend {
   private readonly startedAt = Date.now();
   /** When `expectBrowser()` was last called */
   private expectedAt = 0;
+  private pageTimeoutMs: number | undefined;
   private closing = false;
   private readonly listeners = {
     state: new Set(),
@@ -108,7 +109,20 @@ export class RelayBackend implements BrowserBackend {
     connection: new Set(),
   } as Listeners;
 
-  constructor(private readonly options: RelayBackendOptions) {}
+  constructor(private readonly options: RelayBackendOptions) {
+    this.pageTimeoutMs = options.pageTimeoutMs;
+  }
+
+  /** Applies a page readiness timeout a thin process sent (`BROWSER_MCP_PAGE_TIMEOUT_MS`), including to open slots */
+  setPageTimeoutMs(pageTimeoutMs: number) {
+    if (this.pageTimeoutMs === pageTimeoutMs) {
+      return;
+    }
+    this.pageTimeoutMs = pageTimeoutMs;
+    this.options.log(
+      `Page readiness timeout set to ${pageTimeoutMs} ms (BROWSER_MCP_PAGE_TIMEOUT_MS of a session)`,
+    );
+  }
 
   /** Where Playwright connects: the relay's `/cdp?token=…`, known once the relay listens. Each browser's Playwright adds `&browser=<id>` */
   setCdpUrl(url: string) {
@@ -425,7 +439,7 @@ export class RelayBackend implements BrowserBackend {
         onReleased: (tabId, reason) =>
           this.emit("released", { tabId: this.publicId(slot, tabId), reason }),
         reattachDelayMs: this.options.reattachDelayMs,
-        pageTimeoutMs: this.options.pageTimeoutMs,
+        pageTimeoutMs: () => this.pageTimeoutMs,
       },
     );
     this.slots.push(slot);

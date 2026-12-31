@@ -110,6 +110,7 @@ function openSession(
   client = "claude-code",
   extensionIds?: string[],
   reconnect?: boolean,
+  pageTimeoutMs?: number,
 ) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/client?token=${token}`);
   return new Promise<WebSocket>((resolve, reject) => {
@@ -123,6 +124,7 @@ function openSession(
         capabilities: [],
         pid: process.pid,
         extensionIds,
+        pageTimeoutMs,
         reconnect,
       };
       ws.send(JSON.stringify(hello));
@@ -242,6 +244,29 @@ describe("startDaemon", () => {
     const daemon = await start({ ports: [held, free] });
     expect(daemon.port).toBe(free);
     expect(readDaemonInfo(daemonInfoPath(home))?.port).toBe(free);
+  });
+
+  it("applies a session's page timeout to the backend", async () => {
+    const port = await freePort();
+    const logs: string[] = [];
+    const daemon = await start({
+      port,
+      log: (...args: unknown[]) => logs.push(args.map(String).join(" ")),
+    });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+    const ws = await openSession(
+      port,
+      token,
+      "claude-code",
+      undefined,
+      undefined,
+      2500,
+    );
+    expect(logs.join("\n")).toContain("Page readiness timeout set to 2500 ms");
+    expect(
+      (daemon.backend as unknown as { pageTimeoutMs?: number }).pageTimeoutMs,
+    ).toBe(2500);
+    ws.close();
   });
 
   it("answers a tools/call that runs too long with an error", async () => {

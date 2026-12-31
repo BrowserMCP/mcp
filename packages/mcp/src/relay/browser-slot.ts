@@ -9,6 +9,8 @@ import type { ExposedTab } from "@browsermcp/protocol";
 
 import { CdpBridge } from "@/relay/bridge";
 import type { ExtensionConnection } from "@/relay/extension-connection";
+import { pageTimeoutMessage } from "@/relay/messages";
+import { DEFAULT_PAGE_TIMEOUT_MS } from "@/relay/page-timeout";
 import type { Logger } from "@/utils/log";
 
 export type BrowserSlotOptions = {
@@ -18,8 +20,8 @@ export type BrowserSlotOptions = {
   /** A claimed tab of this browser went away by something other than `release()` (its Chrome tab ID) */
   onReleased(tabId: number, reason: string): void;
   reattachDelayMs?: number;
-  /** How long `waitForPage()` waits for Playwright to see a claimed tab */
-  pageTimeoutMs?: number;
+  /** How long `waitForPage()` waits for Playwright to see a claimed tab; read on each wait so a session's setting applies to open slots */
+  pageTimeoutMs?: () => number | undefined;
 };
 
 /**
@@ -162,10 +164,12 @@ export class BrowserSlot {
         settle();
         resolve(page);
       };
+      const timeoutMs =
+        this.options.pageTimeoutMs?.() ?? DEFAULT_PAGE_TIMEOUT_MS;
       const timeout = setTimeout(() => {
         settle();
-        reject(new Error("The tab didn't become ready in time"));
-      }, this.options.pageTimeoutMs ?? 15_000);
+        reject(new Error(pageTimeoutMessage(timeoutMs)));
+      }, timeoutMs);
       void gone.then(() => {
         if (!settled) {
           settle();

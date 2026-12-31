@@ -512,6 +512,14 @@ class Engine implements CommandEngine {
         images.push({ type: "image", data: data.toString("base64"), mimeType });
       },
       page: async () => (await this.tabState(session)).page,
+      info: async () => {
+        const tabId = this.currentTab(session);
+        if (tabId === null) return null;
+        const state = this.states.get(tabId);
+        if (state && !state.page.isClosed()) return null;
+        const tab = this.backend.tabs().find((t) => t.tabId === tabId);
+        return tab ? { url: tab.url, title: tab.title } : null;
+      },
       tab: () => this.tabState(session),
       currentTabId: () => this.currentTab(session),
       pageForGoto: async () => {

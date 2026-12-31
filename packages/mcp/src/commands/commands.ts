@@ -52,6 +52,8 @@ export interface StepContext {
   image(data: Buffer, mimeType: string): void;
   /** The current tab's page, claimed. Fails with guidance when there's no tab */
   page(): Promise<Page>;
+  /** The current tab's URL and title from the browser's tab list while it has no live Page, else null */
+  info(): Promise<{ url: string; title: string } | null>;
   tab(): Promise<TabState>;
   /** The current tab's ID, or null */
   currentTabId(): number | null;
@@ -990,13 +992,26 @@ export const COMMANDS: CommandDef[] = [
     flags: { max: true },
     maxArgs: 3,
     async run(ctx) {
-      const page = await ctx.page();
       const what = positional(
         ctx.args,
         0,
         "text, value, count, attr, url or title",
       );
       const max = readCap(ctx.args.flags.max);
+      if (what === "url" || what === "title") {
+        const info = await ctx.info();
+        if (info) {
+          // While a tab loads, Chrome can report part of its URL as the title
+          const value =
+            what === "url"
+              ? info.url
+              : info.title && !info.url.includes(info.title)
+                ? info.title
+                : "";
+          if (value) return ctx.print(value);
+        }
+      }
+      const page = await ctx.page();
       if (what === "url") return ctx.print(page.url());
       if (what === "title") return ctx.print(await page.title());
       if (what === "count") {

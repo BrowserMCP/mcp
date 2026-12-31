@@ -723,6 +723,19 @@ describe("tabs", () => {
     );
   });
 
+  it("reads an existing tab's title and URL without claiming it", async () => {
+    const s = session();
+    const userTab = await h.backend.openUserTab(u("/repo"));
+    const text = await h.run(s, `tab select ${userTab}\nget title\nget url`);
+    expect(text).toContain("acme/widget");
+    expect(text).toContain(u("/repo"));
+    expect(h.backend.isClaimed(userTab)).toBe(false);
+    // Once claimed, a tab answers from its live Page
+    await h.run(s, `eval "() => document.title = 'Changed'"`);
+    expect(await h.run(s, "get title")).toContain("Changed");
+    expect(h.backend.isClaimed(userTab)).toBe(true);
+  });
+
   it("notes tabs that pages open and lets the agent switch to them", async () => {
     const s = session();
     await h.run(s, `goto ${u("/popup")}`);
@@ -1060,7 +1073,7 @@ describe("idle release", () => {
       expect(idle.backend.isClaimed(tabId)).toBe(true);
       await new Promise((r) => setTimeout(r, 700));
       expect(idle.backend.isClaimed(tabId)).toBe(false);
-      expect(await idle.run(s, "get title")).toContain("Misc");
+      expect(await idle.run(s, "get text h1")).toContain("Misc");
       expect(idle.backend.isClaimed(tabId)).toBe(true);
     } finally {
       await idle.close();

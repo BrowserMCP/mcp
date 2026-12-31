@@ -265,8 +265,25 @@ describe("RelayBackend", () => {
       pageWaiters: Map<string, unknown>;
     };
     await expect(backend.waitForPage("missing")).rejects.toThrow(
-      "didn't become ready",
+      /didn't become ready in time \(waited 100 ms\).*BROWSER_MCP_PAGE_TIMEOUT_MS/,
     );
+    expect(backend.pageWaiters.size).toBe(0);
+  });
+
+  it("applies a page timeout sent by a session to open slots", async () => {
+    await relay.close();
+    relay = await startTestBackend({ pageTimeoutMs: 30_000 });
+    await connect();
+    const backend = slot() as unknown as {
+      waitForPage(targetId: string): Promise<unknown>;
+      pageWaiters: Map<string, unknown>;
+    };
+    relay.backend.setPageTimeoutMs(50);
+    const started = Date.now();
+    await expect(backend.waitForPage("missing")).rejects.toThrow(
+      /waited 50 ms/,
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
     expect(backend.pageWaiters.size).toBe(0);
   });
 
