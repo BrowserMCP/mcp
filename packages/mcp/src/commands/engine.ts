@@ -57,7 +57,7 @@ export const PAUSED_MESSAGE =
 const NO_TAB_MESSAGE =
   "There's no tab yet: use `goto <url>`, or `tab list` and `tab select <id>` to use one of the user's tabs";
 
-/** How long a step may run before it's abandoned and its tab freed: `--timeout` (or the command's own time) plus headroom, and at least `defaultMs`. Tests lower them */
+/** Step deadlines allow headroom for command and page timeouts, with a floor of `defaultMs`. Tests lower these limits */
 export const stepLimits = { defaultMs: 30_000, headroomMs: 5_000 };
 /** How long a step waits for the extension to report the tabs its page opened. Tests change it */
 export const openedTabWait = { ms: 5_000 };
@@ -97,12 +97,21 @@ class Engine implements CommandEngine {
   private locks = new Map<string, Promise<unknown>>();
   private inFlight = 0;
   private idleTimer: NodeJS.Timeout;
+  private readonly readPageTimeoutMs?: number;
 
   constructor(
     private backend: BrowserBackend,
     private idleReleaseMs: number,
     private log: (...args: unknown[]) => void,
   ) {
+    const configured = process.env.BROWSER_MCP_PAGE_TIMEOUT_MS;
+    if (configured !== undefined) {
+      this.readPageTimeoutMs = pageTimeout(configured);
+      if (this.readPageTimeoutMs === undefined)
+        log(
+          `Ignoring BROWSER_MCP_PAGE_TIMEOUT_MS: expected an integer from 1 to ${TIMEOUT_MAX_MS}`,
+        );
+    }
     backend.on("released", ({ tabId }) => {
       this.dropState(tabId);
       this.pruneClosedTabs();
@@ -324,7 +333,17 @@ class Engine implements CommandEngine {
         const unreportedBefore = new Map(
           [...this.states.values()].map((s) => [s, s.unreportedOpens]),
         );
-        const ctx = this.stepContext(session, args, printed, notes, images);
+        const pageTimeoutMs = def.reads
+          ? (line.pageTimeoutMs ?? this.readPageTimeoutMs)
+          : undefined;
+        const ctx = this.stepContext(
+          session,
+          args,
+          printed,
+          notes,
+          images,
+          pageTimeoutMs,
+        );
         const dialog = await this.runStep(
           session,
           tabId,
@@ -336,7 +355,7 @@ class Engine implements CommandEngine {
                   notes.length = 0;
                 })
             : def.run,
-          stepTimeout(def, args),
+          stepTimeout(def, args, pageTimeoutMs),
         );
         tabId = this.currentTab(session);
         const after = tabId === null ? null : await this.quickInfo(tabId);
@@ -495,7 +514,9 @@ class Engine implements CommandEngine {
     printed: string[],
     notes: string[],
     images: ImageContent[],
+    pageTimeoutMs?: number,
   ): StepContext {
+    const tab = () => this.tabState(session, pageTimeoutMs);
     return {
       args,
       io: session.io,
@@ -511,8 +532,8 @@ class Engine implements CommandEngine {
         }
         images.push({ type: "image", data: data.toString("base64"), mimeType });
       },
-      page: async () => (await this.tabState(session)).page,
-      tab: () => this.tabState(session),
+      page: async () => (await tab()).page,
+      tab,
       currentTabId: () => this.currentTab(session),
       pageForGoto: async () => {
         if (this.currentTab(session) === null) {
@@ -522,15 +543,15 @@ class Engine implements CommandEngine {
           });
           this.adopt(session, tabId, true);
         }
-        return (await this.tabState(session)).page;
+        return (await tab()).page;
       },
       internalCdp: async () => {
-        const state = await this.tabState(session);
+        const state = await tab();
         state.internalCdp ??= await this.backend.cdpSession(state.tabId);
         return state.internalCdp;
       },
       agentCdp: async () => {
-        const state = await this.tabState(session);
+        const state = await tab();
         state.cdp ??= newCdpState(await this.backend.cdpSession(state.tabId));
         return state.cdp;
       },
@@ -545,7 +566,7 @@ class Engine implements CommandEngine {
           });
           this.adopt(session, tabId, true);
           if (url) {
-            const page = (await this.tabState(session)).page;
+            const page = (await tab()).page;
             await page.goto(url, { waitUntil: "commit", timeout: 30_000 });
             await waitForLoad(page);
           }
@@ -703,10 +724,13 @@ class Engine implements CommandEngine {
   }
 
   /** Claims the session's current tab and returns its state, set up on first use after each claim */
-  private async tabState(session: Session): Promise<TabState> {
+  private async tabState(
+    session: Session,
+    pageTimeoutMs?: number,
+  ): Promise<TabState> {
     const tabId = this.currentTab(session);
     if (tabId === null) throw new StepError(NO_TAB_MESSAGE);
-    const page = await this.backend.page(tabId);
+    const page = await this.backend.page(tabId, pageTimeoutMs);
     let state = this.states.get(tabId);
     if (!state || state.page !== page) {
       state?.dispose();
@@ -893,8 +917,18 @@ function shortUrl(url: string, previous: string) {
 
 type TabLock = { tabId: number | null; release: (() => void) | null };
 
-/** How long a step may run: `--timeout` or the command's own time plus headroom, at least the default */
-function stepTimeout(def: CommandDef, args: ParsedArgs): number {
+function pageTimeout(value: string | true): number | undefined {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return undefined;
+  const ms = Number(value);
+  return ms > 0 && ms <= TIMEOUT_MAX_MS ? ms : undefined;
+}
+
+/** A longer readiness wait must fit inside the step deadline too. */
+function stepTimeout(
+  def: CommandDef,
+  args: ParsedArgs,
+  pageTimeoutMs?: number,
+): number {
   const flag = args.flags.timeout;
   const fromFlag = typeof flag === "string" ? Number(flag) : NaN;
   const own =
@@ -905,6 +939,7 @@ function stepTimeout(def: CommandDef, args: ParsedArgs): number {
   return Math.max(
     stepLimits.defaultMs,
     own === undefined ? 0 : own + stepLimits.headroomMs,
+    pageTimeoutMs === undefined ? 0 : pageTimeoutMs + stepLimits.headroomMs,
   );
 }
 
@@ -916,6 +951,7 @@ function formatSeconds(ms: number) {
 type CheckedLine = CommandLine & {
   def: CommandDef;
   args: ParsedArgs;
+  pageTimeoutMs?: number;
   echo: string;
 };
 
@@ -943,10 +979,19 @@ function checkLine(
     }
     const tokens = tokenize(line.source).slice(1);
     if (def.echo) echo = truncate(def.echo(lenientArgs(tokens)), ECHO_MAX);
-    const args = parseArgs(name, tokens, def.flags ?? {});
+    const flags = def.reads
+      ? { ...def.flags, "page-timeout": true }
+      : (def.flags ?? {});
+    const args = parseArgs(name, tokens, flags);
+    const wait = args.flags["page-timeout"];
+    const pageTimeoutMs = wait === undefined ? undefined : pageTimeout(wait);
+    if (wait !== undefined && pageTimeoutMs === undefined)
+      throw new StepError(
+        `--page-timeout takes an integer from 1 to ${TIMEOUT_MAX_MS} milliseconds`,
+      );
     if (def.echo) echo = truncate(def.echo(args), ECHO_MAX);
     checkArgCount(def, args);
-    return { ...line, def, args, echo };
+    return { ...line, def, args, pageTimeoutMs, echo };
   } catch (error) {
     return `✗ step ${line.step}: ${echo} — ${errorMessage(error)}`;
   }

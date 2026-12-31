@@ -24,6 +24,14 @@ Browser MCP lets AI apps such as Claude Code, Cursor and VS Code use your browse
 
 Steps for each AI app, and troubleshooting: [browsermcp.io/docs](https://browsermcp.io/docs). The rest of this README is for developing the server.
 
+## Reading slow tabs
+
+A tab can appear in `tab list` before Playwright can match it to a page. By default, Browser MCP waits up to 15 seconds for that match. To allow 45 seconds for a single read, use `get title --page-timeout 45000`. The same flag works with `find`, `snapshot` and `screenshot`.
+
+To change the default for these reads, set `BROWSER_MCP_PAGE_TIMEOUT_MS` in the environment that starts the shared daemon. An existing daemon picks up changes on restart. Use an integer from 1 to 60000 milliseconds. Invalid settings keep the default, and an invalid flag rejects the call before any command runs.
+
+A timeout reports the tab ID and stops the batch. When checking independent tabs, send a separate `browser` call for each tab so you can move on if one times out.
+
 ## Architecture
 
 ```

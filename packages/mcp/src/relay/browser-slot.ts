@@ -9,6 +9,7 @@ import type { ExposedTab } from "@browsermcp/protocol";
 
 import { CdpBridge } from "@/relay/bridge";
 import type { ExtensionConnection } from "@/relay/extension-connection";
+import { pageTimeoutMessage } from "@/relay/messages";
 import type { Logger } from "@/utils/log";
 
 export type BrowserSlotOptions = {
@@ -141,6 +142,10 @@ export class BrowserSlot {
   waitForPage(
     targetId: string,
     gone: Promise<void> = new Promise(() => {}),
+    {
+      tabId,
+      timeoutMs = this.options.pageTimeoutMs ?? 15_000,
+    }: { tabId?: number; timeoutMs?: number } = {},
   ): Promise<Page | null> {
     const page = this.pages.get(targetId);
     if (page && !page.isClosed()) {
@@ -164,8 +169,8 @@ export class BrowserSlot {
       };
       const timeout = setTimeout(() => {
         settle();
-        reject(new Error("The tab didn't become ready in time"));
-      }, this.options.pageTimeoutMs ?? 15_000);
+        reject(new Error(pageTimeoutMessage(tabId, timeoutMs)));
+      }, timeoutMs);
       void gone.then(() => {
         if (!settled) {
           settle();

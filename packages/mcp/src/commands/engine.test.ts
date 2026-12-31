@@ -895,6 +895,82 @@ cdp events Network.requestWillBeSent --max 2000`,
 const currentTabId = async (s: string) =>
   Number(/\* (\d+)/.exec(await h.run(s, "tab list"))?.[1]);
 
+describe("page readiness", () => {
+  it("uses the daemon's read timeout and lets one command override it", async () => {
+    vi.stubEnv("BROWSER_MCP_PAGE_TIMEOUT_MS", "45000");
+    const custom = await startHarness().finally(() => vi.unstubAllEnvs());
+    try {
+      const s = custom.openSession();
+      await custom.run(s, `goto ${custom.fixtures.url("/misc")}`);
+      const page = vi.spyOn(custom.backend, "page");
+      const { isError, text } = await custom.call(
+        s,
+        "get title\nsnapshot --page-timeout 2500\nget url",
+      );
+      expect(isError, text).toBe(false);
+      expect(page.mock.calls).toEqual([
+        [expect.any(Number), 45000],
+        [expect.any(Number), 2500],
+        [expect.any(Number), 45000],
+      ]);
+    } finally {
+      await custom.close();
+    }
+  });
+
+  it("allows a read to wait longer than the normal step deadline", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    const original = h.backend.page.bind(h.backend);
+    const page = vi
+      .spyOn(h.backend, "page")
+      .mockImplementationOnce(async (id) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return original(id);
+      });
+    const defaultMs = stepLimits.defaultMs;
+    stepLimits.defaultMs = 50;
+    try {
+      const result = await h.call(s, "get title --page-timeout 2000");
+      expect(result.isError, result.text).toBe(false);
+      expect(result.text).toContain("Misc");
+    } finally {
+      stepLimits.defaultMs = defaultMs;
+      page.mockRestore();
+    }
+  });
+
+  it("ignores an invalid daemon setting and keeps the flag off actions", async () => {
+    vi.stubEnv("BROWSER_MCP_PAGE_TIMEOUT_MS", "0");
+    const custom = await startHarness().finally(() => vi.unstubAllEnvs());
+    try {
+      const s = custom.openSession();
+      await custom.run(s, `goto ${custom.fixtures.url("/misc")}`);
+      const page = vi.spyOn(custom.backend, "page");
+      expect(await custom.run(s, "get title")).toContain("Misc");
+      expect(page).toHaveBeenCalledWith(expect.any(Number), undefined);
+      expect(await custom.run(s, "click h1 --page-timeout 500")).toContain(
+        "click has no --page-timeout flag",
+      );
+    } finally {
+      await custom.close();
+    }
+  });
+
+  it("rejects invalid readiness limits before any step runs", async () => {
+    const s = session();
+    for (const value of ["0", "-1", "1.5", "60001", "15s"]) {
+      const { text, isError } = await h.call(
+        s,
+        `goto ${u("/misc")}\nget title --page-timeout ${value}`,
+      );
+      expect(isError).toBe(true);
+      expect(text).toContain("--page-timeout takes");
+      expect(text).toContain("Nothing ran");
+    }
+  });
+});
+
 describe("steps that hang", () => {
   it("abandons a step that never finishes and frees its tab", async () => {
     const s = session();
