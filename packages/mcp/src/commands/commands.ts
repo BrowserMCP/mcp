@@ -1307,7 +1307,10 @@ COMMANDS.push({
     const flags = command.capability
       ? `\nNeeds --caps ${command.capability}.`
       : "";
-    ctx.print(`${command.usage}\n${command.help}${flags}`);
+    const readiness = command.reads
+      ? `\nSet --page-timeout <ms> to wait for this tab to become ready (1 to ${TIMEOUT_MAX_MS} ms).`
+      : "";
+    ctx.print(`${command.usage}\n${command.help}${flags}${readiness}`);
   },
 });
 

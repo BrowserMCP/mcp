@@ -256,6 +256,20 @@ describe("RelayBackend", () => {
     extension.answering = true;
   });
 
+  it("times out just this read and forgets its page waiter", async () => {
+    const extension = await connect();
+    const tabId = await extension.openTab("about:blank");
+    const backend = slot() as unknown as {
+      identify(page: unknown): Promise<void>;
+      pageWaiters: Map<string, unknown>;
+    };
+    backend.identify = async () => {};
+    await expect(relay.backend.page(tabId, 50)).rejects.toThrow(
+      `Tab ${tabId} didn't become ready in time (50 ms)`,
+    );
+    expect(backend.pageWaiters.size).toBe(0);
+  }, 5000);
+
   it("forgets page waiters that timed out", async () => {
     await relay.close();
     relay = await startTestBackend({ pageTimeoutMs: 100 });

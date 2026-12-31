@@ -159,7 +159,7 @@ export interface BrowserBackend {
   /**
    * Claims the tab: attaches the debugger (if needed), announces it to Playwright as a target, and returns its Page. Idempotent. Only claimed tabs are CDP targets (decision 6)
    */
-  page(tabId: number): Promise<Page>;
+  page(tabId: number, pageTimeoutMs?: number): Promise<Page>;
   /** A raw CDP session of its own on a claimed tab, for `cdp` (`--caps cdp`). Domain enables are counted per session, so disabling one here doesn't break Playwright's session */
   cdpSession(tabId: number): Promise<CDPSession>;
   /** Releases a claimed tab: Playwright sees it detach, and the debugger detaches. The tab stays open */

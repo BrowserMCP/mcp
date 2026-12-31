@@ -647,7 +647,7 @@ export class RelayBackend implements BrowserBackend {
   }
 
   /** Claims a tab: one its browser reports (waiting briefly for a tab it hasn't reported yet) */
-  async page(tabId: number): Promise<Page> {
+  async page(tabId: number, pageTimeoutMs?: number): Promise<Page> {
     const { slot, tabId: tab, connection } = await this.usableTab(tabId);
     if (!slot.tabs().some((other) => other.tabId === tab)) {
       await this.waitForTab(slot, tab, this.options.unknownTabWaitMs ?? 1000);
@@ -666,7 +666,10 @@ export class RelayBackend implements BrowserBackend {
         throw new Error(browserDisconnectedMessage(slot.label));
       }
       await slot.browser();
-      const page = await slot.waitForPage(targetInfo.targetId, gone);
+      const page = await slot.waitForPage(targetInfo.targetId, gone, {
+        tabId,
+        timeoutMs: pageTimeoutMs,
+      });
       if (page) {
         return page;
       }

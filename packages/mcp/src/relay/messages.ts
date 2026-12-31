@@ -36,6 +36,14 @@ export function otherDaemonMessage(port: number): string {
   return `No browser is connected to this Browser MCP server. Another one is running on port ${port}, and the browser may be connected to that one instead. It normally exits by itself within a minute: try again then. If it doesn't, ask the user to quit the process that listens on port ${port}, and the browser connects here by itself. If the Browser MCP extension isn't installed: ${HOME_PAGE}`;
 }
 
+export function pageTimeoutMessage(
+  tabId: number | undefined,
+  timeoutMs: number,
+): string {
+  const label = tabId === undefined ? "The tab" : `Tab ${tabId}`;
+  return `${label} didn't become ready in time (${timeoutMs} ms)`;
+}
+
 export const TAB_DETACHED_MESSAGE =
   "The tab detached from the debugger before it was ready, so Browser MCP let it go. Another extension on the page may keep putting its frame back. Try again, or use another tab";
 
